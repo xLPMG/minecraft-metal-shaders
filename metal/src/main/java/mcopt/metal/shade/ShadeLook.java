@@ -33,9 +33,10 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	public static final int SIZE = 1136;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyMagic at 1200 = 1216 bytes). */
+	public static final int SIZE = 1216;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
-	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, SUN_ART = 272, AMBIENT_ART = 288,
+	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
 		FOG_MISC = 464, VL = 480, WET = 496, WIND = 512, CLOUDS0 = 528, CLOUDS1 = 544, WATER_SHADOW = 560, WATER = 576, WATER_ABS = 592, TINT_RECT = 608,
 		EYE = 624, SKY_GOLD_H = 640, SKY_GOLD_Z = 656, NIGHT = 672, SSR = 688, CLOCK2 = 704, RENDER_SCALE = 720, EXPOSURE_CFG = 736, DIM_TINT = 752, FLASH = 768,
@@ -43,7 +44,21 @@ public final class ShadeLook {
 		// (1.1) the player's settings the shaders read (ShadeSettings / the settings screen; shade_look.metal user0..3)
 		USER0 = 1024, USER1 = 1040, USER2 = 1056, USER3 = 1072, USER4 = 1088,
 		// (1.2.9 look pass, Look2) the new atmosphere's shader values (shade_look.metal look2a, look2b)
-		LOOK2A = 1104, LOOK2B = 1120;
+		LOOK2A = 1104, LOOK2B = 1120,
+		// (fantasy style, Fantasy) x the soft terminator's softness, y the shaded side's violet fill, z the block light's extra reach
+		FANTASY = 1136,
+		// (fantasy style, post) x the split-tone grade's strength, y the shadow toe's lift, z the bloom-vignette coupling
+		FANTASY_POST = 1152,
+		// (pack moon) Minecraft's own sun and moon textures while the player keeps them: x the kept moon's brightness (0 = the sky's
+		// own moon), y the kept sun quad's size, z the kept moon quad's, w the moon's halo (shade_look.metal user5)
+		USER5 = 1168,
+		// (rainbow) x how much of the rainbow shows (weather.Rainbow; 0 = none), yz the sun it stands opposite of along the sun's
+		// path, w the clouds' base over the eye in shower distances (shade_look.metal user6)
+		USER6 = 1184,
+		// (fantasy style, magic) x the iridescent rim's strength (the cyan->violet Fresnel edge on terrain, foliage and
+		// water), y the glowing mist (the low mist layer's own violet light), z the drifting motes (blue points of light in
+		// that mist), w the bloom chain's chromatic dispersion (the hue shift per octave, and the outer mip's split)
+		FANTASY_MAGIC = 1200;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -80,8 +95,8 @@ public final class ShadeLook {
 	private static final float[][] SKY_ROSE = {{-6, 0f}, {-3, 0.32f}, {0, 0.64f}, {4, 0.70f}, {9, 0.56f}, {16, 0.28f}, {26, 0.07f}, {34, 0f}};
 	/** This frame's rose weight (0 by day and in rain). */
 	public float skyRose;
-	/** Rose strength per look (epic, storybook, natural). */
-	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f};
+	/** Rose strength per look (epic, storybook, natural, fantasy: a storybook evening keeps the rose). */
+	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f};
 	/** (2026-11) The evening rose's default share (mcopt.shade.skyRoseAmount; 1 = M3 to candidate 4). */
 	static final float ROSE_AMOUNT = 0.25f; // (run at-e: 0.25-0.3 keeps a warm hint low down, the upper sky blue as Photon's)
 	/**
@@ -93,14 +108,28 @@ public final class ShadeLook {
 	}
 	private static final int K_GAMMA = 1, K_LIGHT = 2, K_AMB = 3, K_SAT = 6, K_CONTRAST = 7, K_BLOOM = 8, K_VL = 9, K_MIST = 10, K_WB = 11;
 
-	// ---- look presets (bible §3.6): epic, storybook, natural -------------------------------------------------------------
-	private static final float[] PRESET_GAMMA = {1.0f, 1.15f, 0.9f}, PRESET_SAT = {0.08f, 0.14f, 0.02f}, PRESET_CONTRAST = {1.05f, 0.97f, 0.95f},
-		PRESET_BLOOM = {1.0f, 1.25f, 0.8f}, PRESET_LAMBDA = {0.55f, 0.40f, 0.70f}, PRESET_INSET = {0.20f, 0.16f, 0.24f}, PRESET_VL = {1.0f, 1.25f, 0.8f},
-		PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f};
+	// ---- look presets (bible §3.6): epic, storybook, natural, fantasy -----------------------------------------------------
+	// (fantasy, index 3, Fantasy.java: soft warm light and a lilac shade: more saturation than storybook with a softer, lower
+	// contrast curve, so nothing crushes to black; a wide, soft bloom; a slightly lower auto-exposure share so the golden hour holds)
+	private static final float[] PRESET_GAMMA = {1.0f, 1.15f, 0.9f, 1.18f}, PRESET_SAT = {0.08f, 0.14f, 0.02f, 0.17f},
+		PRESET_CONTRAST = {1.05f, 0.97f, 0.95f, 0.93f},
+		PRESET_BLOOM = {1.0f, 1.25f, 0.8f, 1.35f}, PRESET_LAMBDA = {0.55f, 0.40f, 0.70f, 0.45f}, PRESET_INSET = {0.20f, 0.16f, 0.24f, 0.14f},
+		PRESET_VL = {1.0f, 1.25f, 0.8f, 1.3f}, PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f, 0.95f};
 
 	// ---- tuning knobs ----------------------------------------------------------------------------------------------------
 	/** Tone curve anchors: mid-grey in -> out, white point (scene) -> peak (display). */
 	static final float MID_IN = 0.18f, MID_OUT = 0.20f, WHITE = 12f, SHOULDER = 0.92f;
+	/**
+	 * (dark nights) darkNightEv's levels, as the ground's light before exposure at the night's own exposure (ShadeSky.EXPOSURE_MAX
+	 * with the player's EV): without rain DARK_CLEAR of the same night's clear midnight (its moon at the highest) and never less
+	 * than DARK_STORM, which a new moon's midnight just reaches; in full rain DARK_STORM (0.052 exposed), x(1 + DARK_THUNDER) in
+	 * a thunderstorm, whose darker sky and fog make the same ground read darker; and the most stops it may take. The rain's set
+	 * in game (2026-12, a hilltop over a lake at midnight; picture mean of 255, black is 16): rain 40 at the full moon and 28 at
+	 * the new moon, thunder 36 and 26, against 44 and 25 on clear nights; the ground close by 23 and 20, against 27 and 18.
+	 */
+	static final float DARK_CLEAR = 0.8f, DARK_STORM = 0.0325f, DARK_THUNDER = 0.2f, DARK_MAX_EV = 3f;
+	/** (dark nights) Stops a dark scene sits under the meter's key, about (the night's metered scenes: 3.3 to 4.6): its share of them is what the meter asks for. */
+	static final float DARK_SCENE_EV = 4f;
 	/** Auto-exposure metering key (the metered mean luminance maps to this, pre-exposed) and bounds around the reference. */
 	static final float METER_KEY = 0.30f, EV_DOWN = 1.75f, EV_UP = 1.75f, EV_UP_NIGHT = 0.6f, TAU_UP = 0.6f, TAU_DOWN = 2.2f;
 	/** Haze (Rayleigh-like) extinction at its base, per block, and scale height; base height above sea level. */
@@ -108,8 +137,14 @@ public final class ShadeLook {
 	/** The keyframes' mist sigma column (x 1e-3 / block) is scaled by this: at full strength a low sun drowns the near field. */
 	static final float MIST_SCALE = 0.35f;
 	public static final float HAZE_H = 48f, HAZE_BASE = 16f, MIST_H = 10f, MIST_BASE = 4f, MIST_ALBEDO = 0.9f, SEA = 63f;
-	/** Sun and moon disc angular radius (radians). */
-	static final float SUN_RADIUS = (float) Math.toRadians(1.0), MOON_RADIUS = (float) Math.toRadians(0.65);
+	/** The sun's angular radius for the soft shadows (radians); the discs in the sky are SUN_DISC and MOON_DISC. */
+	static final float SUN_RADIUS = (float) Math.toRadians(1.0);
+	/**
+	 * (bigger discs) The sun's and the moon's discs in the sky at Sun size / Moon size 100 %: 4 and 5 degrees wide. Before, 2
+	 * and 1.3 (the real ones are 0.5): small next to Minecraft's own 8.6 and 5.7, and timid in a sky this size. The soft
+	 * shadows keep SUN_RADIUS; the sun's disc keeps its light (shade_m2.metal shadeSkyRadiance2: a quarter of the radiance).
+	 */
+	static final float SUN_DISC = (float) Math.toRadians(2.0), MOON_DISC = (float) Math.toRadians(2.5);
 
 	/** Full-scene EDR curve through the same mid-grey and a headroom-dependent white. */
 	public void putHdrCurve(ByteBuffer b, float peak) {
@@ -124,6 +159,16 @@ public final class ShadeLook {
 	public final float[] ambientTint = new float[3], wbGain = new float[3];
 	public float toneB, toneBeta, inset, exposureRef;
 	public float starBrightness, moonPhaseAngle, borderRadius;
+	/**
+	 * (cloudlike fog, the morning burn-off) How much of a dawn fog is still standing, 0..1: 1 from before dawn through roughly an
+	 * hour after sunrise, down to 0 by the time the sun reaches {@link #FOG_BURN_TOP} degrees, and 1 again from dusk onward. It
+	 * is a SHAPE, not a strength: the fog module turns it into the medium thinning, the banks shrinking and their edges fraying
+	 * (ShadeFog), and the player's own knobs scale the whole thing. Only fog is meant to burn off - the ground mist's own keyframe
+	 * is left alone, since a mist that vanishes at 9 am would be missed in a valley that wants it all day.
+	 */
+	public float fogBurn = 1f;
+	/** The sun elevation (degrees) by which a dawn fog has fully burned off. */
+	public static final float FOG_BURN_TOP = 22f;
 	private float eyeSky = 1f;
 	/** (1.2.9, issue #66) How far the hour's and the weather's grade applies: 1 under the sky, 0 where no sky light reaches the eye. */
 	public float outdoor = 1f;
@@ -235,6 +280,17 @@ public final class ShadeLook {
 			float photon = (this.rising > 0f ? 7f : 5f) * me + (sunY > 0f ? 0.1f * (1f - me) : 0f) + 2f * blue;
 			this.mistSigma = Math.max(this.mistSigma, gm * photon / MIST_SCALE);
 		}
+		// (cloudlike fog) The morning burn-off, fogBurn: a dawn fog is still whole through the blue hour and the first hour of sun,
+		// thins as the ground warms, and has gone by the time the sun is FOG_BURN_TOP degrees up; on the way down it comes back
+		// from that same elevation, so an evening fog forms rather than snapping in at sunset. Only the RISING side burns:
+		// descending, the sun is losing its heat and a fog that has formed stays. Rain holds it (the ground does not warm), and
+		// the fog module reads this as the medium thinning, the banks shrinking and their edges fraying - the order a real bank
+		// goes, its wisps separating long before it is gone. mcopt.shade.fog.burnOff (live, 0..1) is how far the player wants it:
+		// 0 = a fog that never burns off, 1 = the full morning.
+		float burnTop = FOG_BURN_TOP;
+		float burnUp = this.rising > 0f ? 1f - smooth(6f, burnTop, this.elevation) : 1f;
+		float burnK = mcopt.metal.shade.fog.FogDefaults.live("burnOff") * (1f - 0.6f * rain);
+		this.fogBurn = 1f - (1f - burnUp) * burnK;
 		// golden-hour sky gain (mornings a little less warm), none in rain
 		float[] sg = SKY_GOLD[SKY_GOLD.length - 1];
 		if (this.elevation <= SKY_GOLD[0][0]) sg = SKY_GOLD[0];
@@ -306,6 +362,7 @@ public final class ShadeLook {
 		if (f.naturalLighting > 0f) lightK *= 1f + 0.35f * f.naturalLighting;
 		gradeLight(f.sky.light, f.sky.sunLight ? this.chromaGamma : 1f, this.lightMul * lightK);
 		look2Pre(f, rain); // (1.2.9 look pass) the new atmosphere's CPU items (Look2; nothing with mcopt.shade.look2=false)
+		fantasyPre(f, rain); // (fantasy style) the golden light and the low valley mist (nothing with another style)
 		// white balance (mired shift from D65: positive = the image warmer), partial strength
 		float mired = 1e6f / 6504f + this.whiteBalance;
 		float[] target = blackbody(1e6f / Math.max(mired, 20f)), d65 = blackbody(6504f);
@@ -330,8 +387,11 @@ public final class ShadeLook {
 		// overcast is darker than a clear day (rain palette, bible §3.3): -0.7 EV at full rain
 		// (1.1) user.nightEv: the player's night brightness, EV added in the dark (the same night weight as the grade's above)
 		// (1.2.9, issue #66) the overcast's -0.7 EV only under the sky (outdoor, above)
-		this.exposureRef = f.exposure * (float) Math.pow(2, ShadeSettings.ev() + Live.f(U + "nightEv", 0f, -2f, 3f) * night - 0.7f * rain * this.outdoor
-			+ this.l2Ev * this.outdoor);
+		float nightEv = Live.f(U + "nightEv", 0f, -2f, 3f);
+		this.exposureRef = f.exposure * (float) Math.pow(2, ShadeSettings.ev() + nightEv * night - 0.7f * rain * this.outdoor + this.l2Ev * this.outdoor);
+		// (dark nights) ... and the eye keeps adapting while the land is darker than its night: storms, their end, dusk and dawn
+		this.darkLift = (float) Math.pow(2, darkNightEv(f, rain, thunder, nightEv));
+		this.exposureRef *= this.darkLift;
 		this.eyeSky += (f.eyeSkyLight / 15f - this.eyeSky) * (1f - (float) Math.exp(-this.dt / 1.5f));
 		// night sky
 		this.starBrightness = f.starBrightness * (1f - rain) * Live.f(U + "stars", 1f, 0f, 4f); // (1.1) user.stars
@@ -360,6 +420,15 @@ public final class ShadeLook {
 		this.features = bits;
 	}
 
+	/**
+	 * (pack moon) The sky draws its own moon (mcopt.shade.moon, live); false = Minecraft's, or the resource pack's, is kept and
+	 * drawn in HDR behind the clouds (celestial.fs.metal). Unset, it follows "Shader sky" (mcopt.shade.stars), which decided the
+	 * moon too before this option existed: a player who had turned the shader's sky off keeps Minecraft's moon.
+	 */
+	public static boolean ownMoon() {
+		return Live.b("mcopt.shade.moon", Live.b("mcopt.shade.stars", ShadeConfig.STARS));
+	}
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -375,10 +444,26 @@ public final class ShadeLook {
 			// w (FT2.10): the torch light's caustics on the bottom of water (mcopt.shade.water.torchCaustics, live; 0 = FT2.9)
 			Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.torchCaustics", 1f), 0f));
 		// (1.1) user.sunSize / user.moonSize: the discs (and what is masked around them); the soft shadows keep the real sun's size (user0.x)
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_RADIUS * Live.f(U + "sunSize", 1f, 0.3f, 4f), MOON_RADIUS * Live.f(U + "moonSize", 1f, 0.3f, 4f),
+		// (pack moon) while Minecraft's / the resource pack's moon is kept (mcopt.shade.moon=false, live), z is that texture's disc
+		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
+		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
+		boolean ownMoon = ownMoon();
+		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
-		float[] l = f.sky.light;
-		put4(b, SUN_ART, l[0], l[1], l[2], 1f);
+		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
+		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
+		// (rainbow) x how much of the bow shows this frame: the weather's (after rain, weather.Rainbow) times user.rainbow (live).
+		// yz the sun it stands opposite of, along the sun's path (x along the world's x, y up the path): the one it formed under,
+		// not this frame's (weather.Rainbow). w the eye's reach under the clouds: the shower's near edge is
+		// mcopt.shade.rainbowNear blocks away (live, 60), its far one three times that, and where the clouds' base is nearer
+		// along a ray the eye reaches no drop under them; the base's height over the eye in those units (0 with the eye in or
+		// over the clouds; all of the bow where these clouds don't draw, and with the key at 0)
+		float bowBase = mcopt.metal.shade.clouds.ShadeClouds.layerBase(), bowNear = Live.f("mcopt.shade.rainbowNear", 60f, 0f, 1e6f);
+		float bowReach = Float.isNaN(bowBase) || bowNear <= 0f ? 1e6f : Math.max(bowBase - (float) f.cameraY, 0f) / bowNear;
+		put4(b, USER6, mcopt.metal.shade.weather.Rainbow.amount(), mcopt.metal.shade.weather.Rainbow.placeX(f.sunDir.x),
+			mcopt.metal.shade.weather.Rainbow.placeY(f.sunDir.x), bowReach);
+		// (rainbow) live controls in the old, unread sunArt slot: colours, land strength, the shower's near edge in blocks
+		put4(b, RAINBOW, Live.i("mcopt.shade.rainbowColours", 1) == 1 ? 1f : 0f, Live.f("mcopt.shade.rainbowLand", 1f, 0f, 2f), bowNear, 0f);
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * f.rain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
 		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, 0f);
 		// w (1.1): the water's clarity (ShadeSettings: its absorption divided by it; 1 = as released; was the unused scene contrast)
@@ -391,13 +476,44 @@ public final class ShadeLook {
 		put4(b, OUTPUT, 1f, 1f, 1f, inverseMax);
 		// w (FT2.11): moving water's look (mcopt.shade.water.falls, live, 0..2; 0 = FT2.10): ripples sliding down falling water's sides and
 		// streaky, rougher currents (water.metal shadeWaterFallNormal / shadeWaterAlong); the bloom never used w (lens dirt, reserved)
-		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + f.rain),
+		// x: the bloom's base mix. z: the fog glow (the extra bloom where the haze or the mist has dimmed the pixel), scaled by
+		// the player's mcopt.shade.user.fogGlow (1 = as released): the "the distance glows" look. At 0 the bloom stays a glow
+		// around bright things and no longer thickens the air, which is what a look whose light comes from the fog's own motes
+		// wants (the motes are picked up by the base mix, as any other light of the scene).
+		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + f.rain) * Live.f(U + "fogGlow", 1f, 0f, 3f),
 			Math.min(Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.falls", 1f), 0f), 2f));
 		float haze = (1f + 1.0f * this.rainFog) * ShadeSettings.haze();
-		put4(b, FOG_R, HAZE_SIGMA[0] * haze, HAZE_SIGMA[1] * haze, HAZE_SIGMA[2] * haze, HAZE_H);
+		// (cloudlike fog, mcopt.metal.shade.fog) While the marcher is the fog, the analytic haze stands down: the scene is already
+		// fogged by the march's own extinction, and letting both run would put two extinctions on the far field (the "milky
+		// veil" the look was tuned away from, doubled). hazeScale is 1 with the module off or not the fog this frame, so nothing
+		// changes for it.
+		//
+		// The weight does NOT follow the march's density any more. It used to, so that a low sigma would not snap the analytic
+		// haze off while the march added almost nothing; but that made a thin bank - or a fog burnt off at 9 am - hand the
+		// distance back to a haze nobody had been seeing, so the fog vanished and a veil appeared in its place. Now the module
+		// either owns the distance or it does not (ShadeFog.weight: 0 when it is not the fog, 1 inside its band, fading out over
+		// 24 blocks above the band and 16 below it, where one slab of air can no longer fog the whole view).
+		// NOTE this scales what the FINAL PASS fogs with only: hazeSigmaLuma() deliberately stays unscaled, because the
+		// volumetric light's shafts must keep carving a medium of the old density even while the analytic fog stands down
+		// (zeroing it there would silently switch the god rays off).
+		float fogWeight = Math.clamp(mcopt.metal.shade.fog.ShadeFog.weight(), 0f, 1f);
+		float hazeScale = 1f - fogWeight * (1f - Math.clamp(mcopt.metal.shade.fog.FogDefaults.live("hazeResidual"), 0f, 1f));
+		// (the fog's mode) OFF means no fog of any kind, so the analytic haze goes to zero here too. Classic leaves it alone
+		// (weight() is 0 in that mode, so hazeScale is 1: the haze IS the classic fog). The mode is read here, live: this pack
+		// runs BEFORE ShadeFog.frame() in the frame, so a cached mode would be a frame behind the player's switch.
+		int fogMode = mcopt.metal.shade.ShadeSettings.fog();
+		boolean fogOff = fogMode == ShadeSettings.FOG_OFF;
+		if (fogOff) hazeScale = 0f;
+		put4(b, FOG_R, HAZE_SIGMA[0] * haze * hazeScale, HAZE_SIGMA[1] * haze * hazeScale, HAZE_SIGMA[2] * haze * hazeScale, HAZE_H);
 		// (FT2.7, audit idx 49) the mist's albedo goes to 0.6 with the rain as its other terms do, linearly: a step at rain 0.5 cut its
 		// in-scatter (aM / (1 - aM / 2)) by half in one frame, the fog popped darker as the rain came in
-		put4(b, FOG_M, this.mistSigma * 1e-3f * MIST_SCALE, MIST_H * (1f + 2f * this.rainFog), SEA + MIST_BASE, MIST_ALBEDO + (0.6f - MIST_ALBEDO) * f.rain);
+		// (fantasy style) the mist layer sits lower and reaches higher, so valleys, rivers and forest floors gather it and the hills
+		// above stay clear (fantasyMistBase / fantasyMistHeight; 0 / 1 in the other styles)
+		// The ground mist is its OWN layer and is NOT scaled by hazeScale: it is the low mist in the valleys, not the haze's
+		// distance, and it stays in the volumetric mode (where the haze stands down) exactly as it did before this module. Only
+		// the fog's OFF mode takes it away, since that means no fog at all.
+		put4(b, FOG_M, this.mistSigma * 1e-3f * MIST_SCALE * (fogOff ? 0f : 1f), MIST_H * (1f + 2f * this.rainFog) * this.fantasyMistHeight,
+			SEA + MIST_BASE + this.fantasyMistBase, MIST_ALBEDO + (0.6f - MIST_ALBEDO) * f.rain);
 		// w: the haze's evening glow, its strength times its bell around the sun's elevation (-1 degree, 2.5 wide): the same for
 		// every pixel, so made here once instead of in shadeHazeInscatter per pixel (2026-10-08 optimisation)
 		double glowBell = Math.exp(-Math.pow((this.elevation + 1.0) / 2.5, 2.0));
@@ -433,13 +549,12 @@ public final class ShadeLook {
 		put4(b, RENDER_SCALE, f.renderScale, (float) (Math.log(f.mipScale) / Math.log(2)), f.width, f.height);
 		// at night the meter may brighten less (night stays night: the reference is already lifted for it)
 		// (1.2.9, issue #66) only under the sky (outdoor): in a cave the night's tighter bound kept torch-lit tunnels ~1.4x darker than at noon
-		float nightUp = EV_UP - (EV_UP - EV_UP_NIGHT) * (1f - smooth(-10f, -2f, this.elevation)) * this.outdoor;
+		float nightUp = meterUp(f, this.elevation);
 		// (1.1) user.exposureSpeed: how fast the eye adapts (2 = twice as fast)
 		float speed = Live.f(U + "exposureSpeed", 1f, 0.2f, 5f);
 		float tauUp = TAU_UP, tauDown = TAU_DOWN;
 		if (f.naturalLighting > 0f) {
 			float blend = Math.min(f.naturalLighting, 1f), extra = Math.max(f.naturalLighting - 1f, 0f);
-			nightUp += blend * (0.75f - 0.4f * extra - nightUp);
 			tauUp += blend * (2.5f + extra - tauUp);
 			tauDown += blend * (0.45f - 0.1f * extra - tauDown);
 		}
@@ -464,8 +579,7 @@ public final class ShadeLook {
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
 		putRows(b, GRADE_OUT_INV, this.gradeOutInv);
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
-		boolean autoExposure = ShadeConfig.AUTO_EXPOSURE && !"fixed".equals(Live.s("mcopt.shade.exposure", "auto"));
-		float lambda = autoExposure ? Math.min(PRESET_LAMBDA[ShadeSettings.look()] * Live.f(U + "autoExposure", 1f, 0f, 2f), 1f) * this.l2Lambda : 0f;
+		float lambda = meterShare() * this.l2Lambda;
 		put4(b, EXPOSURE_REF, this.exposureRef, lambda, METER_KEY, this.snapExposure ? 1f : 0f);
 		this.snapped = this.snapExposure;
 		this.snapExposure = false;
@@ -498,7 +612,99 @@ public final class ShadeLook {
 		put4(b, LOOK2A, this.l2Sheen, this.l2Face, Look2.v("sheenHue", 0.75f, 0f, 1f), Look2.v("nearEnd", 80f, 0f, 512f));
 		// w (candidate 8): the soft shadows' smallest penumbra, blocks (mcopt.shade.shadowMinBlur, live; 0 = 1.2.8's crisp contact shadows)
 		put4(b, LOOK2B, this.l2Sky[0], this.l2Sky[1], this.l2Sky[2], Live.f("mcopt.shade.shadowMinBlur", 0.1f, 0f, 0.5f));
+		// (fantasy style, shade_m2.metal) x the soft terminator's softness, y the violet fill the shaded side keeps, z the block
+		// light's extra reach (all 0 with another style: its exact numbers)
+		put4(b, FANTASY, Fantasy.k("softness") * Fantasy.v("terminator", 0.85f, 0f, 1f),
+			Fantasy.k("shadowTint") * Fantasy.v("shadeFill", 0.55f, 0f, 1f), Fantasy.k("blockLight") * Fantasy.v("torchReach", 0.5f, 0f, 1f), 0f);
+		// (fantasy style, post; ShadePainterly and the final pass) x the split-tone grade's strength (0 with another style: their
+		// exact numbers), y the shadow toe's lift (the black floor's multiplier: 1 = as released), z the bloom-vignette coupling,
+		// w the pastel sky (sky_lut.metal: the chroma pulled out of the sky toward a pale violet-white at the same luminance)
+		put4(b, FANTASY_POST, Fantasy.style() ? Fantasy.pct("splitTone", 0.45f, 0f, 1f) : 0f,
+			Fantasy.style() ? Fantasy.pct("shadowLift", 1.6f, 0f, 4f) : 1f, Fantasy.style() ? Fantasy.pct("bloomVignette", 0.7f, 0f, 1f) : 0f,
+			Fantasy.style() ? Fantasy.pct("pastelSky", 0f, 0f, 1f) : 0f);
+		// (fantasy style, magic) x the iridescent rim, y the glowing mist, z the drifting motes, w the bloom chain's
+		// chromatic dispersion. All 0 with another style: their exact numbers.
+		// The rim's and the motes' hues (cyan->violet, blue) are the style's identity and live in the shader; only their
+		// strengths are the player's, so each knob is one number and the shader has one branch.
+		// The mist glow and the motes are 0 by default: they are opt-in effects (the look's value is 0, the profile sets
+		// them), and at 0 the final pass skips them with one compare and draws exactly what it drew before they existed.
+		put4(b, FANTASY_MAGIC, Fantasy.magic("iridescence", 0.5f), Fantasy.magic("mistGlow", 0f),
+			Fantasy.magic("motes", 0f), Fantasy.magic("bloomDispersion", 0.5f));
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
+		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
+		// picture as it was before the eye opened up for the storm night
+		if (this.darkLift > 1f) b.putFloat(FLASH + 12, b.getFloat(FLASH + 12) / this.darkLift);
+	}
+
+	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */
+	private float darkLift = 1f;
+	/** (dark nights) This night's clear midnight, the moon at its highest: its own result, so it keeps its own cache (ShadeSky.compute). */
+	private final ShadeSky.Result midnight = new ShadeSky.Result();
+	private ShadeSky.Sky midnightSky;
+
+	/**
+	 * (dark nights) Stops of exposure the eye gains while the land under the open sky is darker than its night. Every night's
+	 * exposure sits pinned at ShadeSky.EXPOSURE_MAX with the meter's +0.6 EV on top, so whatever takes light away from there on
+	 * lands on the picture whole and the land reads black. Measured in game (picture mean of 255, black at 16; the ground close by
+	 * on a clear night 27 at the full moon, 18 at the new): a rainy night (85 % of the moonlight gone, the closed deck's shadow,
+	 * the overcast's -0.7 EV in update) 16.0 to 16.4; the minute after the rain, while its deck still covers the moon, 17.2 to
+	 * 18.0, and 27 only two minutes on; and every dusk and dawn 18.5 under a full moon: the meter may add 1.75 EV while the sun
+	 * is near the horizon and 0.6 at night (meterUp), an allowance that leaves between 2 and 10 degrees of sun under the horizon,
+	 * while the moon's light only comes in from 6 to 13 and grows with its height. The eye now keeps adapting until the ground's
+	 * own light (the moon's or the sun's under the clouds, the sky's, the game's Brightness) reaches a level: DARK_CLEAR of the
+	 * same night's clear midnight, so a night stays about as bright from dusk to dawn and under its clouds as its moon makes it,
+	 * and at least DARK_STORM; in rain DARK_STORM whatever the moon. Nothing while the ground is brighter than that (by day, in
+	 * the twilight the meter still covers, at midnight under a clear sky), nothing in a cave, nothing outside the overworld. The
+	 * levels stand above the look's own darkening of the evening and of the rain (l2Ev): those keep working on everything
+	 * brighter. mcopt.shade.user.darkAdapt (live): the levels' multiplier, 0 = the nights as they were. Call after the light is
+	 * graded (f.sky.light carries its multipliers; the midnight's moon gets the night's here). nightEv: the player's night
+	 * brightness.
+	 */
+	private float darkNightEv(ShadeFrame f, float rain, float thunder, float nightEv) {
+		float amount = Live.f(U + "darkAdapt", 1f, 0f, 2f);
+		if (this.outdoor <= 0f || amount <= 0f || f.dimension != ShadeFrame.DIM_OVERWORLD) return 0f;
+		if (this.midnightSky == null || this.midnightSky.moonPhase() != f.moonPhase) {
+			double[] sun = new double[3];
+			ShadeSky.celestial(Math.PI, sun); // the sun straight under, the moon opposite it
+			this.midnightSky = new ShadeSky.Sky((float) sun[0], (float) sun[1], (float) sun[2], (float) -sun[0], (float) -sun[1], (float) -sun[2], f.moonPhase, 0f, 0f);
+		}
+		ShadeSky.Result s = f.sky, m = this.midnight;
+		ShadeSky.compute(this.midnightSky, m);
+		float moonGain = KEYS[0][K_LIGHT] * Live.f(U + "moonLight", 1f, 0.2f, 4f) * (1f + 0.35f * f.naturalLighting); // as update grades it
+		float clear = Math.max(DARK_CLEAR * (moonGain * ShadeSky.luma(m.light[0], m.light[1], m.light[2]) * Math.max(m.lightDir[1], 0f)
+			+ ShadeSky.luma(m.ambientSky[0], m.ambientSky[1], m.ambientSky[2]) + f.minAmbient), DARK_STORM);
+		float want = (clear + (DARK_STORM * (1f + DARK_THUNDER * thunder) - clear) * rain) * amount;
+		// the clouds' shadow on the light (ShadeFrame.cloudShade), faded out toward a low light as CloudParams.shadowStrength is
+		float shade = f.cloudShade * smooth(0.04f, 0.18f, s.lightDir[1]);
+		float ground = ShadeSky.luma(s.light[0], s.light[1], s.light[2]) * Math.max(s.lightDir[1], 0f) * (1f - shade)
+			+ ShadeSky.luma(s.ambientSky[0], s.ambientSky[1], s.ambientSky[2]) + f.minAmbient;
+		// the night's own exposure: the cap every night sits at, with the player's EV
+		float night = ShadeSky.EXPOSURE_MAX * (1f + f.nightVision) * (float) Math.pow(2, ShadeSettings.ev() + nightEv);
+		// the meter's part of the picture's exposure, now and at night: in a dark scene all it may add, or its share of the scene's stops
+		float share = meterShare();
+		float meterNow = Math.min(meterUp(f, this.elevation), share * this.l2Lambda * DARK_SCENE_EV), meterNight = Math.min(meterUp(f, -90f), share * DARK_SCENE_EV);
+		float ev = (float) (Math.log(want * night / Math.max(this.exposureRef * ground, 1e-6f)) / Math.log(2.0)) + meterNight - meterNow;
+		return Math.min(Math.max(ev, 0f), DARK_MAX_EV) * this.outdoor;
+	}
+
+	/**
+	 * The most the meter may add to the exposure reference (EV) at a sun elevation (degrees): at night it may brighten less (night
+	 * stays night: the reference is already lifted for it). (1.2.9, issue #66) only under the sky (outdoor): in a cave the night's
+	 * tighter bound kept torch-lit tunnels ~1.4x darker than at noon.
+	 */
+	private float meterUp(ShadeFrame f, float elevation) {
+		float up = EV_UP - (EV_UP - EV_UP_NIGHT) * (1f - smooth(-10f, -2f, elevation)) * this.outdoor;
+		if (f.naturalLighting > 0f) {
+			float blend = Math.min(f.naturalLighting, 1f), extra = Math.max(f.naturalLighting - 1f, 0f);
+			up += blend * (0.75f - 0.4f * extra - up);
+		}
+		return up;
+	}
+
+	/** (1.1) How much of the metered scene the exposure follows, before the look's own share (l2Lambda); 0 with a fixed exposure. */
+	private static float meterShare() {
+		boolean autoExposure = ShadeConfig.AUTO_EXPOSURE && !"fixed".equals(Live.s("mcopt.shade.exposure", "auto"));
+		return autoExposure ? Math.min(PRESET_LAMBDA[ShadeSettings.look()] * Live.f(U + "autoExposure", 1f, 0f, 2f), 1f) : 0f;
 	}
 
 	// ---- (1.2.9 look pass) the new atmosphere (Look2): all 1 / 0 with mcopt.shade.look2=false ---------------------------------
@@ -608,6 +814,31 @@ public final class ShadeLook {
 			float hg = 0.0795775f * (1f - g * g) / (float) Math.pow(Math.max(x, 1e-4f), 1.5);
 			this.l2Sheen = Look2.v("sheenGain", 0.55f, 0f, 4f) * kh * hg * linearStep(-0.8f, -0.2f, mu) * (1f - rain) * smooth(-2f, 4f, e);
 		}
+	}
+
+	// ---- (fantasy style) the golden light and the low valley mist (Fantasy.java; all neutral with another style) -------------
+	/** This frame's extra mist base height (blocks above the usual base) and its scale height's multiplier (1 = as before). */
+	private float fantasyMistBase, fantasyMistHeight = 1f;
+
+	/**
+	 * The fantasy style's CPU items, after the light is graded and before the grade matrices are built: a warmer, slightly stronger
+	 * direct light by day (golden sunlight against the cool shade) and the mist layer's base and height for the valleys. Nothing
+	 * with another style (Fantasy.style() false makes every k 0).
+	 */
+	private void fantasyPre(ShadeFrame f, float rain) {
+		this.fantasyMistBase = 0f;
+		this.fantasyMistHeight = 1f;
+		if (!Fantasy.style()) return;
+		float e = this.elevation;
+		// the golden sunlight: warm the direct light (chroma power keeps its luminance) and lift it a little, by day and clear
+		float day = smooth(-4f, 8f, e) * (1f - rain);
+		float kw = Fantasy.k("sunColor") * day;
+		if (f.sky.sunLight && kw > 0f) gradeLight(f.sky.light, 1f + Fantasy.v("sunGamma", 0.22f, 0f, 0.8f) * kw, 1f + Fantasy.v("sunGain", 0.12f, 0f, 0.6f) * kw);
+		// the low valley mist: the layer's base sits lower (so the mist gathers below the hills) and it reaches higher; the
+		// density keeps following the hour's keyframe (the morning's boost included), so nights and clear noons stay light
+		float km = Fantasy.k("mist");
+		this.fantasyMistBase = -6f * km;
+		this.fantasyMistHeight = 1f + 0.6f * km;
 	}
 
 	// ---- values for modules (volumetric light: its open-air medium follows E06's haze and mist) ---------------------------

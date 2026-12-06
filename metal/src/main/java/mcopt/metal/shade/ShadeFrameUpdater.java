@@ -199,6 +199,7 @@ public final class ShadeFrameUpdater {
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;
 		f.rain = level != null ? level.getRainLevel(partial) : 0f;
 		f.thunder = level != null ? level.getThunderLevel(partial) : 0f;
+		f.cloudShade = mcopt.metal.shade.clouds.ShadeClouds.groundShade(); // (dark nights) as of last frame
 		f.gameTimeSeconds = ((state.gameTime % 72000L) + partial) / 20f;
 		f.partialTick = partial;
 
@@ -281,6 +282,12 @@ public final class ShadeFrameUpdater {
 				(float) (state.gameTime / 24000L), (float) ((now / 1_000_000L) % 3_600_000L) / 1000f, snap);
 		}
 
+		// (rainbow) the shower's memory and the bow (ShadeLook.user6): the rain that falls here, the sky's coverage as of last frame
+		mcopt.metal.shade.weather.Rainbow.step(Math.min(dt, 0.25f),
+			mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain,
+			mcopt.metal.shade.clouds.ShadeClouds.skyCoverage(), f.sunDir.x, f.sunDir.y,
+			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap);
+
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed
 			float waterRain = mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain;
@@ -301,6 +308,9 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.clouds.ShadeClouds.ON && ShadeConfig.HDR && !ShadeBindings.fallback()) {
 			mcopt.metal.shade.clouds.ShadeClouds.update(ShadeBindings.ctx(), enc, f, ShadeBindings.currentLook());
 		}
+		// cloudlike fog: registers its before-tonemap hook (the work happens there, on the HDR scene with the depth still live)
+		// and publishes this frame's haze scale for ShadeLook. After the clouds: it marches their noise texture.
+		if (mcopt.metal.shade.fog.ShadeFog.on() && ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.fog.ShadeFog.frame(f, LOOK);
 		// FT1: Distant Horizons' own SSAO / TAA / vanilla fade off while the shade frame runs (back to its settings otherwise)
 		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(ShadeConfig.HDR && !ShadeBindings.fallback());
 		// M3 dynamic lights: this frame's lights into their ring slot, occupancy refresh, visibility volumes (before the world)

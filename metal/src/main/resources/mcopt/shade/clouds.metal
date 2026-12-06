@@ -37,17 +37,22 @@
 #ifndef MCOPT_SHADE_CLOUDS_PASSES
 #define MCOPT_SHADE_CLOUDS_PASSES
 
-// Per-frame parameters (mcopt.metal.shade.clouds.CloudParams packs exactly this layout: 2 matrices + 25 float4 = 528 bytes).
+// Per-frame parameters (mcopt.metal.shade.clouds.CloudParams packs exactly this layout: 2 matrices + 27 float4 = 560 bytes).
 struct CloudParams {
 	float4x4 invViewProj;  //   0 this frame's clip -> camera-relative world, without the TAA jitter
 	float4x4 prevViewProj; //  64 last frame's camera-relative world (re-based on this camera) -> clip, without jitter
 	float4 size;           // 128 xy history size (px), zw march size (px)
 	float4 frame;          // 144 xy this frame's checkerboard slot (0..N-1 each), z 1 = drop the history, w most frames blended (age cap)
 	float4 layer;          // 160 x cumulus base y, y cumulus top y (absolute), z camera y (absolute), w curvature 1/(2 R) (1/blocks)
-	float4 shape;          // 176 x coverage 0..1, y type (0 flat .. 1 towering), z extinction per block at density 1, w erosion
+	float4 shape;          // 176 x coverage (to 1 the sky's fraction; (overcast) past 1, in rain and thunder (CloudWeather), the cells merge
+	                       //     into a deck; the regional coverage passes 1 only once this base does, which only rain and thunder do, so a
+	                       //     day without rain looks the same at any Amount), y type (0 flat .. 1 towering), z extinction per block at
+	                       //     density 1, w erosion
 	float4 origin;         // 192 xy the camera's xz in the weather map's space (blocks, wrapped, wind included), zw the same for
 	                       //     the 3D noise (mcopt.shade.clouds.noiseDrift 0.82 x the wind: the clouds boil a little as they drift)
-	float4 wind;           // 208 xy how far the clouds moved since last frame (blocks), z cirrus coverage, w rain/storm 0..1
+	float4 wind;           // 208 xy how far the clouds moved since last frame (blocks), z cirrus coverage, w (storm bases) the storm
+	                       //     deck's relief: the storm amount (0.75 in rain, 1 in thunder, rising before the rain) x
+	                       //     mcopt.shade.clouds.stormRelief; 0 = none (every day without rain: the same picture as before)
 	float4 light;          // 224 rgb irradiance from the light reaching the cloud layer (sun or moon; before exposure), w 1 sun
 	float4 lightDir;       // 240 xyz toward the light (unit), w M3.1 dev bits (mcopt.shade.clouds.dev; CLOUD_DEV_*)
 	float4 ambTop;         // 256 rgb mean sky radiance above the layer (before exposure), w albedo
@@ -58,7 +63,8 @@ struct CloudParams {
 	float4 look;           // 336 x powder, y silver lining, z forward g, w overall opacity (fades the clouds in/out)
 	float4 dome;           // 352 x dome updates so far (wrapped; FT2.8 audit idx 28, was the width: the size is the history's), y (FT2.10)
 	                       //     the bases' spread (share of the thickness a base rises by with the weather map's fine fBm, cloudBaseH),
-	                       //     z blend of the new march, w primary steps of the dome march
+	                       //     z the share of the dome the new march replaces (mcopt.shade.clouds.domeBlend; over the first updates
+	                       //     after a reset 1/2, 1/3, ...: the mean of the marches so far), w primary steps of the dome march
 	float4 misc;           // 368 x frame counter, y first light step (blocks; 0 = 4), z ground height (absolute y: rays stop there), w detail strength
 	float4 windDir;        // 384 xy unit axis of the cirrus streaks (fixed in the world; cirrus.zw is in its frame), z checkerboard N (1-4),
 	                       //     w radians a march sample covers (history pixel angle x N; the noise mip by distance)
@@ -93,14 +99,19 @@ struct CloudParams {
 	float4 look2;          // 528 (1.2.9 look pass, Look2 clouds; (1, 0, 0, 1) = 1.2.8) the fine detail: x its frequency (x 1/60 blocks), y the
 	                       //     curl-like warp of its sample position (blocks; 0 = none), z that warp's frequency (radians per block), w the
 	                       //     detail's mip offset over the billows' (1 = M3: one mip blurrier)
+	float4 storm;          // 544 (storm sky; all 0 = the deck of before) x the rain deck's contrast (mcopt.shade.clouds.stormDeck x
+	                       //     CloudWeather.wetLook, how far the sky is in its rain), y how much its far underside lightens
+	                       //     (.stormHorizon, the same x the closed deck), z the thunder (0..1), w the thunder's light and dark
+	                       //     areas (.stormCells x the thunder)
 };
-static_assert(sizeof(CloudParams) == 544, "CloudParams layout (CloudParams.java)");
+static_assert(sizeof(CloudParams) == 560, "CloudParams layout (CloudParams.java)");
 
 // M3.1 dev bits (CloudParams.lightDir.w; CloudConfig.DEV_*): an M3.1 saving switched back to M3's way, for pricing in game
 #define CLOUD_DEV_OLD_RESOLVE 1024 // the resolve reads its five march distances one by one (M3)
 #define CLOUD_DEV_OLD_MARCH 2048   // the march looks the sky up for every ray, cloud or not (M3)
 #define CLOUD_DEV_OLD_MIP 8192     // the billow noise from its full-size level at any distance (M3)
 #define CLOUD_DEV_OLD_SHADOW 1048576 // (FT2.7) the shadow map's 6 fixed slices through the slab at any sun height (FT2.6)
+#define CLOUD_DEV_PRE_LIGHT 64 // (2026-12-05) the light fetches issued ahead of the density test inside a cloud (the old march): in-session pricing (free bit 64, safely inside float32's 2^24 exact-integer range)
 // (v12-opt) function constants 0-2: the dev bits, mode bits and style (art.w) compiled in. mcclouds.m's lean march and resolves
 // (mc_clouds_lean) are specialized for the values the settings had at startup and bound on the frames whose CloudParams carry
 // exactly those values; unset (every other pipeline), the passes read them from CloudParams as before. The same arithmetic
@@ -108,6 +119,18 @@ static_assert(sizeof(CloudParams) == 544, "CloudParams layout (CloudParams.java)
 constant int CLOUD_FC_DEV [[function_constant(0)]];
 constant int CLOUD_FC_MODE [[function_constant(1)]];
 constant float CLOUD_FC_STYLE [[function_constant(2)]];
+// (storm sky) function constant 3: the storm looks a pipeline is built with. Bit 0: the rain deck's contrast and its lighter
+// far underside (storm.x, storm.y); bit 1: the thunder's light and dark areas (storm.w). mcclouds.m builds the march and the
+// dome per value and CloudParams.looks names this frame's, so the pipelines of a sky without these looks (their keys are 0
+// by default) hold none of their code: unset = 0. Where nothing sets function constants (an offline tool that compiles this
+// file), a #define CLOUD_DEFAULT_SKY_LOOKS ahead of it stands in.
+#ifndef CLOUD_DEFAULT_SKY_LOOKS
+#define CLOUD_DEFAULT_SKY_LOOKS 0
+#endif
+constant int CLOUD_FC_SKY_LOOKS [[function_constant(3)]];
+constant int cloudLooks = is_function_constant_defined(CLOUD_FC_SKY_LOOKS) ? CLOUD_FC_SKY_LOOKS : CLOUD_DEFAULT_SKY_LOOKS;
+constant bool cloudWetLooks = (cloudLooks & 1) != 0;
+constant bool cloudStormCells = (cloudLooks & 2) != 0;
 constant bool cloudFc = is_function_constant_defined(CLOUD_FC_DEV) && is_function_constant_defined(CLOUD_FC_MODE) && is_function_constant_defined(CLOUD_FC_STYLE);
 constant int cloudFcDev = cloudFc ? CLOUD_FC_DEV : 0;
 constant int cloudFcMode = cloudFc ? CLOUD_FC_MODE : 0;
@@ -282,6 +305,21 @@ kernel void cloud_bake_weather(texture2d<half, access::write> out [[texture(0)]]
 #define CLOUD_NOISE_SCALE (1.0 / 120.0)
 #define CLOUD_DETAIL_SCALE (1.0 / 60.0)
 #define CLOUD_NOISE_TEXEL (120.0 / 64.0) // blocks per texel of the billow noise
+// (storm bases) The rain's closed deck seen from below was one evenly lit grey sheet: every column is thick, so the light from
+// below (ambBottom, the same everywhere) is all a base shows. With wind.w > 0 (rain, thunder, the minutes before them) a base
+// is darker the more cloud stands above it (cloudSampleLight): dark masses with lighter seams, as a storm's deck has.
+// CLOUD_STORM_SHADE: the most of the light from below a base loses, from none where CLOUD_STORM_U0 of a full column stands
+// above it to all of that from CLOUD_STORM_U1 (the share, not the optical depth: that one is past 10 under the whole deck
+// and tells nothing apart; the seams keep the brightness the flat deck had); CLOUD_STORM_FINE: how much of that share is
+// the sample's own density (the billows: finer, ragged masses) instead of the column's shape above it (the cells: broad
+// ones). Light only: the deck's shape and opacity stay as they were, and so does the march's cost (lumps hanging under the
+// thick columns were tried with it: 0.41 ms of march in a storm for the ragged base, and 0.11 ms on a clear day for the code).
+#ifndef CLOUD_STORM_SHADE
+#define CLOUD_STORM_SHADE 0.85
+#define CLOUD_STORM_U0 0.15
+#define CLOUD_STORM_U1 0.55
+#define CLOUD_STORM_FINE 0.5
+#endif
 
 struct CloudRay {
 	float a, b, y0; // altitude above the curved ground along the ray: y0 + b t + a t^2
@@ -347,7 +385,8 @@ static inline bool cloudBlockFilled(float2 cell, constant CloudParams &c, textur
 		return weather.sample(cloudRep, (cell + 0.5) / size, level(0.0)).r > 0.5h;
 	}
 	half4 w = weather.sample(cloudRep, (cell + 0.5) * (CLOUD_BLOCK / CLOUD_WEATHER_TILE), level(0.0));
-	float cov = saturate(c.shape.x + (float(w.r) - 0.5) * 0.55);
+	// (overcast) capped at 1 until the base passes it, see shape.x
+	float cov = min(c.shape.x + (float(w.r) - 0.5) * 0.55, max(1.0, 3.0 * c.shape.x - 2.0));
 	return float(w.g) > 1.0 - cov;
 }
 static inline bool cloudBlockCell(float2 xz, constant CloudParams &c, texture2d<half> weather) {
@@ -402,8 +441,10 @@ static float cloudDensity(float3 p, float y, int q, constant CloudParams &c, tex
 	float spread = cloudSpreadDist(distXZ, c);
 	h = cloudBaseH(h, w, spread);
 	if (h <= 0.0) return 0.0;
-	// coverage varies by region (the weather map's r), the cells (g) say where the cumulus stand
-	float cov = saturate(c.shape.x + (float(w.r) - 0.5) * 0.55);
+	// coverage varies by region (the weather map's r), the cells (g) say where the cumulus stand;
+	// past 1 (overcast) there is cloud between the cells too, because core > 0 everywhere; the cap keeps it at 1 until the base
+	// passes 1 (shape.x in the struct above), so a day without rain is as before at any Amount
+	float cov = min(c.shape.x + (float(w.r) - 0.5) * 0.55, max(1.0, 3.0 * c.shape.x - 2.0));
 	float cell = float(w.g);
 	float core = saturate((cell - (1.0 - cov)) / max(cov, 0.08)); // 0 at a cloud's footprint edge, 1 in its core
 	// vertical profile (after Photon's cumulus shaping): a flat base, the footprint shrinking toward an egg-shaped top; the
@@ -448,7 +489,7 @@ static inline float cloudDensityMath(half4 w, half4 n, half4 m, float h, int q, 
 	h = cloudBaseH(h, w, spread);
 	if (h <= 0.0) return 0.0;
 	half hh = half(h);
-	half cov = saturate(half(c.shape.x) + (w.r - 0.5h) * 0.55h);
+	half cov = min(half(c.shape.x) + (w.r - 0.5h) * 0.55h, max(1.0h, 3.0h * half(c.shape.x) - 2.0h)); // (overcast) capped, see shape.x
 	half core = saturate((w.g - (1.0h - cov)) / max(cov, 0.08h));
 	half sy = half(c.shape.y);
 	half topH = mix(0.38h, 1.0h, sy) * (0.45h + 0.55h * core);
@@ -603,6 +644,12 @@ static inline float3 cloudSampleLight(float tauL, float dUp, float d, float st, 
 	half tauUp = half((dUp * 0.7 + d * 0.3) * sigma * above * c.art.z);
 	half tauDown = half(d * sigma * (y - c.layer.x) * c.art.z * 0.75);
 	half eDown = exp(-tauDown);
+	// (storm bases) under a storm the light from below is what little comes through the deck and back off the dark land: less
+	// where much cloud stands above than under a seam
+	if (c.wind.w > 0.0) {
+		half u = half(mix(dUp, d, CLOUD_STORM_FINE) * above / (c.layer.y - c.layer.x)); // the share of a full column that stands above
+		eDown *= 1.0h - half(c.wind.w * CLOUD_STORM_SHADE) * smoothstep(half(CLOUD_STORM_U0), half(CLOUD_STORM_U1), u);
+	}
 	half eU0 = exp(-tauUp);
 	half tauLh = half(tauL);
 	half eL0 = hasLight ? exp(-tauLh) : 0.0h;
@@ -684,6 +731,8 @@ static CloudResult cloudMarch(float3 dir, CloudRay r, bool hasSeg, float t0, flo
 	bool light2 = cloudMode(c, CLOUD_MODE_LIGHT2), haveL = false, odd = false;
 	// M3.3 (CLOUD_MODE_BATCH): fetches issued together (the M3 noise sampler, dev bit OLD_MIP, and > 4 light steps keep the chain)
 	bool batch = cloudMode(c, CLOUD_MODE_BATCH) && !cloudDev(c, CLOUD_DEV_OLD_MIP) && lsteps <= 4;
+	// (2026-12-05) the light march runs only after a density hit; dev bit PRE_LIGHT issues it ahead of the test, as before
+	bool preLight = cloudDev(c, CLOUD_DEV_PRE_LIGHT);
 	float lastTauL = 0.0, lastUp = 0.0, pw0 = 0.0, pd = 0.0, pst = 0.0, ph = 0.0, py = 0.0;
 	// inside the layer the steps start short and grow with distance
 	float dtl = inside ? dt * 0.08 : dt;
@@ -739,7 +788,7 @@ static CloudResult cloudMarch(float3 dir, CloudRay r, bool hasSeg, float t0, flo
 		float above = c.layer.y - y;
 		bool needL = !(light2 && haveL && !odd);
 		// (2.0.1 opt) only pre-batch light fetches when already actively inside a cloud (miss == 0 && haveL): avoids 7 wasted fetches on exit misses
-		bool preL = batch && needL && miss == 0 && haveL;
+		bool preL = preLight && batch && needL && miss == 0 && haveL;
 		float d, tauL = 0.0, dUp = 0.0;
 		if (preL) {
 			d = cloudDensityB(p, y, T > 0.25 ? q : 1, c, weather, noise, detail, lod, distXZ);
@@ -1121,6 +1170,36 @@ static inline bool cloudRayMissesAll(float3 dir, constant CloudParams &c, float 
 	return c.layer.z + dy * maxT + c.layer.w * maxT * maxT < c.layer.x;
 }
 
+// (storm sky, storm.w) The thunder's deck in broad light and dark areas instead of one even darkness: thin stretches let the
+// light above through (2.5 to 3.4 times the scattered light, with a little of the ground's bounce) and the cores keep 0.4 to
+// 0.7 of it. One mip-filtered read of the weather map at 0.75 of its frequency, taken 18 blocks inside the deck where the ray
+// enters it: a place that depends on the ray alone, so the march's jitter cannot move the pattern and the wind carries it with
+// the clouds. Faded out over the lowest degrees above the horizon (the fog's colour stays the deck's there), with distance
+// (2800 to 5000 blocks) and for a camera inside or above the deck. Light only: the deck's shape and opacity are untouched.
+static __attribute__((noinline)) float3 cloudStormCellLight(CloudResult cu, float3 dir, CloudRay ray, float entry,
+                                                            float foot, constant CloudParams &c, texture2d<half> weather) {
+	float t = entry + 18.0;
+	float below = 1.0 - smoothstep(c.layer.x - 30.0, c.layer.x + 8.0, c.layer.z);
+	float aboveHaze = smoothstep(0.025, 0.085, dir.y);
+	float weight = c.storm.w * below * aboveHaze * (1.0 - smoothstep(2800.0, 5000.0, t));
+	if (weight <= 0.0) return cu.S;
+	float scale = 0.75 * c.art2.x / CLOUD_WEATHER_TILE; // three repeats across the ordinary weather origin wrap
+	float2 uv = (c.origin.xy + dir.xz * t) * scale + float2(0.19, 0.37);
+	float footprint = t * foot / max(dir.y + 2.0 * ray.a * t, 0.12);
+	float lod = max(log2(max(footprint * scale * 512.0, 1.0)), 2.0);
+	float4 w = float4(weather.sample(cloudRepMip, uv, level(lod)));
+	float field = 0.68 * w.r + 0.32 * w.b;
+	float core = smoothstep(0.32, 0.66, field);
+	// some bounce stays under the nearest cores, and the thinner cloud above shows its light more the steeper the ray
+	float steeper = smoothstep(0.16, 0.58, dir.y);
+	float3 thin = float3(2.55, 2.55, 2.48) + 0.90 * steeper;
+	float3 thick = float3(0.42, 0.47, 0.53) + 0.20 * steeper;
+	float3 gain = mix(thin, thick, core);
+	float bounce = shadeLuma(c.ambBottom.rgb) * c.ambBottom.w * c.ambTop.w;
+	float fill = (0.17 + 0.09 * steeper) * bounce * (1.0 - core) * (1.0 - core) * (1.0 - cu.T);
+	return mix(cu.S, cu.S * gain + fill * float3(0.91, 0.98, 1.04), weight);
+}
+
 // Cumulus + cirrus toward dir with aerial perspective: (S, T) and the apparent distance (-1: no cloud).
 static CloudResult cloudSky(float3 dir, int steps, int lsteps, int q, float jitter, constant ShadeFrame &f, constant CloudParams &c,
                             texture2d<half> weather, texture3d<half> noise, texture2d<half> lut, sampler lutS, float foot,
@@ -1169,7 +1248,30 @@ static CloudResult cloudSky(float3 dir, int steps, int lsteps, int q, float jitt
 		float3 sky = batch ? skyPre : shadeSkyLookup(dir, lut, lutS, f);
 		float hf = cloudHorizonFade(dir, c);
 		if (c.hz.x > 0.0) hf *= mix(1.0, smoothstep(-0.5 * c.hz.y, c.hz.y, dir.y), c.hz.x);
+		if (cloudWetLooks && c.storm.x > 0.0 && cu.dist > 0.0) {
+			// (storm sky, storm.x) more contrast under the rain's deck. The storm bases (cloudSampleLight) already tell the dark
+			// masses from the seams by how much of the ground's bounce a ray kept: that measure grades the light once per ray,
+			// before the air softens it. The masses go down to 0.71 of their light (0.57 in thunder), the seams up to 1.37
+			float bounce = shadeLuma(c.ambBottom.rgb) * c.ambBottom.w * c.ambTop.w;
+			float lowLight = shadeLuma(cu.S) / max(bounce * (1.0 - cu.T), 1e-4);
+			// a broad shoulder, so the small differences between the march's samples of the deck stay small
+			float seam = smoothstep(0.16, 1.05, lowLight);
+			float relief = mix(mix(0.71, 0.57, c.storm.z), 1.37, seam);
+			float below = 1.0 - smoothstep(c.layer.x - 32.0, c.layer.x + 25.0, c.layer.z);
+			cu.S *= 1.0 + c.storm.x * below * (relief - 1.0);
+		}
+		if (cloudStormCells && c.storm.w > 0.0 && hitCu && cu.dist > 0.0)
+			cu.S = cloudStormCellLight(cu, dir, rs, cu0, foot, c, weather);
 		cu = cloudAerial(cu, sky, hf, c);
+		if (cloudWetLooks && c.storm.y > 0.0 && cu.dist > 0.0) {
+			// (storm sky, storm.y) the deck's far underside, low over the horizon, takes the rain haze's colour: a lighter band
+			// behind the nearer, darker bases, which gives the deck its depth. Scattered light only, the opacity stays
+			float low = 1.0 - smoothstep(0.015, 0.19, dir.y);
+			float distant = smoothstep(1100.0, 4100.0, cu.dist);
+			float below = 1.0 - smoothstep(c.layer.x - 48.0, c.layer.x + 10.0, c.layer.z);
+			float3 veil = mix(float3(shadeLuma(sky)), sky, 0.24) * (0.68 * (1.0 - cu.T));
+			cu.S = mix(cu.S, veil, c.storm.y * low * distant * below * hf);
+		}
 		ci = cloudAerial(ci, sky, hf, c);
 		al = cloudAerial(al, sky, hf, c);
 	}
@@ -1230,27 +1332,32 @@ fragment CloudMarchOut cloud_march(CloudVsOut in [[stage_in]], constant ShadeFra
 	return o;
 }
 
-// 5-tap Catmull-Rom of the history (rgb and transmittance) in FP16 math (exact float2 UVs)
+// 5-tap Catmull-Rom of the history (rgb and transmittance): the wind moves the clouds a fraction of a pixel every frame, and
+// bilinear reprojection would blur the history a little more each frame. In FP32, as before 2.0.1: in FP16 a reprojection a
+// few thousandths of a pixel long (a still camera, clouds near the direction the wind blows to or from) was not the near-copy
+// it should be, the error took the offset's sign, and the unmarched pixels carry it for ~80 frames: a vertical seam through
+// the clouds where the wind's reprojection changes sign (due east and west with the default wind), 1 to 2 display levels,
+// back 1 to 3 s after every history reset. Offline (300 frames toward +X, coverage 0.9): there in FP16, gone without wind
+// and in FP32; the resolve costs +0.007 ms at 3024x1964 (0.141 -> 0.147, 0.171 -> 0.178, 0.127 -> 0.134 in three scenes).
 static inline half4 cloudCatmullRom(texture2d<half> tex, float2 uv, float2 size) {
 	float2 pos = uv * size;
 	float2 t1 = floor(pos - 0.5) + 0.5;
-	half2 f = half2(pos - t1);
-	half2 f2 = f * f;
-	half2 w0 = f * (-0.5h + f * (1.0h - 0.5h * f));
-	half2 w1 = 1.0h + f2 * (-2.5h + 1.5h * f);
-	half2 w2 = f * (0.5h + f * (2.0h - 1.5h * f));
-	half2 w3 = f2 * (-0.5h + 0.5h * f);
-	half2 w12 = w1 + w2;
+	float2 f = pos - t1;
+	float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	float2 w3 = f * f * (-0.5 + 0.5 * f);
+	float2 w12 = w1 + w2;
 	float2 inv = 1.0 / size;
-	float2 t0 = (t1 - 1.0) * inv, t3 = (t1 + 2.0) * inv, t12 = (t1 + float2(w2 / w12)) * inv;
-	half4 c = tex.sample(cloudClamp, float2(t12.x, t0.y)) * (w12.x * w0.y)
-		+ tex.sample(cloudClamp, float2(t0.x, t12.y)) * (w0.x * w12.y)
-		+ tex.sample(cloudClamp, t12) * (w12.x * w12.y)
-		+ tex.sample(cloudClamp, float2(t3.x, t12.y)) * (w3.x * w12.y)
-		+ tex.sample(cloudClamp, float2(t12.x, t3.y)) * (w12.x * w3.y);
-	half wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+	float2 t0 = (t1 - 1.0) * inv, t3 = (t1 + 2.0) * inv, t12 = (t1 + w2 / w12) * inv;
+	float4 c = float4(tex.sample(cloudClamp, float2(t12.x, t0.y))) * (w12.x * w0.y)
+		+ float4(tex.sample(cloudClamp, float2(t0.x, t12.y))) * (w0.x * w12.y)
+		+ float4(tex.sample(cloudClamp, t12)) * (w12.x * w12.y)
+		+ float4(tex.sample(cloudClamp, float2(t3.x, t12.y))) * (w3.x * w12.y)
+		+ float4(tex.sample(cloudClamp, float2(t12.x, t3.y))) * (w12.x * w3.y);
+	float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
 	c /= wsum;
-	return half4(max(c.rgb, 0.0h), saturate(c.a));
+	return half4(half3(max(c.rgb, 0.0)), half(saturate(c.a)));
 }
 
 struct CloudResolveOut {

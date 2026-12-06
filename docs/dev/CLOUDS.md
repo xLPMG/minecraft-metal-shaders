@@ -1,5 +1,96 @@
 # Volumetric clouds (M3 module, branch `m3-clouds` from `m2.1`)
 
+## The reflection dome blinked (2026-12-05, M1 Max)
+
+A player's report: the clouds mirrored in a river or lake blink while the camera aims below the horizon and stop as soon
+as the sky is on screen; the rate follows the frame rate; of all the switches only `mcopt.shade.clouds.dome=false` stops it.
+
+- Cause: `cloud_dome` marches every texel once per update with few samples (10 at balanced, steps up to 64 blocks since
+  2.0.1) at offsets drawn again at every update, and replaced 0.4 of the dome with that one march. So each update (every
+  8th frame at performance / balanced) moved a texel by 40 % of the difference between two noisy marches: blobs one or two
+  dome texels wide popping in the reflection, 7.5 times a second at 60 fps and 15 at 120. The water shows them wherever it
+  reads the dome: where the mirrored sky is off screen (the camera aimed down), and on far water, which always reads it.
+  Where the mirrored sky is on screen the reflection is last frame's image, which is why it stops there.
+- It is in main 7135513 as it is in a build with the open sky pull requests merged (below): none of them brought it.
+- Fix: `mcopt.shade.clouds.domeBlend` (live), **0.15** by default (0.4 = before). After a reset the first updates take
+  1/2, 1/3, ... (the plain mean of the marches so far), so a fresh dome settles in a few updates. Same passes, same GPU time.
+- Method: `mcbench.ab=still=...`, drifting clouds, 60 fps cap, 1920x1022-point window recorded at 60 fps (ffmpeg
+  avfoundation, x264 crf 12, halved to 1920 wide), 10 s phases switching live keys. Over the water's crop, 8x8-pixel block
+  means; **jump** = RMS of the blocks' frame-to-frame change on the frames where the dome flips, in excess of the other
+  frames (levels of 255); **blocks** = blocks moving by more than 2 levels, per dome update. Dome GPU ms: the mod's timer
+  (`mcopt.shade.clouds.gpuTimer`), per strip (a strip every 2nd frame at balanced). `sophie` hilltop 1264.7,111,1043.95,
+  morning, clear; pose A yaw -121 pitch 20 (day time 1167), pose B yaw -100 pitch 22 (day time 1800). The clouds differ
+  from run to run and drift within one: the same setting measured twice in a run differs by up to a third.
+
+What was tried, on a build of main with the open pull requests #84 to #96 merged (the fork's `dev` 669feff) and switches
+for the experiments (the step cap and the empty-air tests are not in this change):
+
+| Setting (the rest as shipped) | Pose A: jump / blocks / dome ms | Pose B: jump / blocks / dome ms |
+|---|---|---|
+| blend 0.4 (before), start and end of the run | 0.277 / 3.4 / 0.357 and 0.367 / 7.3 / 0.343 | 0.284 / 9.5 / 0.362 and 0.287 / 9.8 / 0.353 |
+| blend 0.3 | | 0.124 / 1.2 / 0.374 |
+| blend 0.2 | | 0.056 / 0.1 / 0.378 |
+| **blend 0.15** | 0.057 / 0.1 / 0.342 | 0.038 / 0.0 / 0.369 |
+| blend 0.1 | | 0.038 / 0.0 / 0.373 |
+| dome off (the method's floor) | 0.047 / 0.0 / 0 | 0.037 / 0.0 / 0 |
+| `domeSteps` 40 | 0.071 / 0.1 / 0.633 | 0.049 / 0.0 / 0.675 |
+| `domeSteps` 20 | 0.206 / 1.7 / 0.453 | |
+| step cap 24 (the screen march's, the dome's before 2.0.1) | 0.127 / 0.6 / 0.525 | 0.081 / 0.6 / 0.573 |
+| step cap 32 | 0.163 / 1.2 / 0.466 | |
+| step cap 40 | 0.195 / 1.7 / 0.447 | |
+| step cap 24 and `domeSteps` 20 | 0.174 / 1.0 / 0.609 | |
+| empty-air tests at most 48 blocks apart (cap 64) | 0.246 / 3.1 / 0.474 | |
+
+- main against that build, pose A, blend 0.4, start and end of each run: main 7135513 0.387 / 8.2 and 0.369 / 7.0;
+  669feff 0.271 / 3.3 and 0.242 / 2.9 (and the table's 0.277 / 3.4, 0.367 / 7.3 in another run).
+- **The fix on main 7135513**, 0.15 and 0.4 alternated in one run per pose, three 10 s phases each (jump / blocks):
+
+  | | blend 0.4 (before) | blend 0.15 | dome off |
+  |---|---|---|---|
+  | Pose A | 0.237 / 3.2, 0.276 / 4.1, 0.269 / 3.8 | **0.037 / 0.0, 0.043 / 0.0, 0.026 / 0.0** | 0.032 / 0.0 |
+  | Pose B | 0.262 / 7.6, 0.351 / 14.3, 0.359 / 14.2 | **0.130 / 0.0** (the first phase after the warm-up), **0.022 / 0.0, 0.048 / 0.0** | 0.037 / 0.0 |
+
+  Dome GPU 0.41 to 0.45 ms per strip with either blend. (On 669feff, pose B: 0.15 0.043 / 0.0 and 0.053 / 0.0; 0.4
+  0.280 / 9.6 and 0.340 / 14.4.)
+- Tried and not kept: finer marches. The 2.0.1 step cap (64 blocks, was the screen march's 24) about doubled the jumps,
+  but going back costs +0.17 to +0.21 ms per strip and still leaves 0.08 to 0.13; 40 steps reach the floor for +0.3 ms.
+  Closer empty-air tests alone change nothing: the noise is in the in-cloud samples, not in clouds a long step misses.
+- What the slower blend costs: the dome follows a change over ~6 updates instead of ~2 (~50 frames at performance /
+  balanced: 0.4 s at 120 fps, 0.8 s at 60; half that at quality / ultra). The wind and the time of day are far slower.
+  In a fast flight the mirrored clouds trail by that time: at 22 blocks/s and 60 fps about 18 blocks, 2 to 3 degrees for
+  clouds 400 blocks away (two dome texels). Looked at after a dome off -> on switch (a reset): the mirrored clouds are
+  there on the first frame and settle without speckle.
+- Not looked at: motion over water by eye; quality / ultra (updates every 4th frame); the blocky style.
+- The offline preview never drew new offsets for its dome (its `domeUpdates` stays 0, which now also makes its blend 1):
+  its screen and shadow pictures are byte-identical with the fix, its 17 `_dome.png` change a little (mean 0.01 to 0.09 /
+  255, the drifting clouds no longer averaged over the frames), and it cannot show this noise either way. (Run on 669feff,
+  where #94 has the preview back in step with the shaders; on main it stops at its size check, issue #85.)
+
+## Light after the density hit (2026-12-05, M1 Max)
+
+`cloudMarch` issued the light march's fetches (`cloudLightDepthB` and the density above) in the same batch as the density
+sample whenever the previous step was inside a cloud (`preL`, "2.0.1 opt"), and threw them away when the sample missed. It
+now runs the light march only after a hit, the way the non-batched path always did: same positions and maths, the light
+routine still batches its own fetches. Dev bit `PRE_LIGHT` (64, `mcopt.shade.clouds.dev`, read every frame) brings the
+old pre-batched path back for in-session pricing.
+
+- Offline (`tools/shade/clouds/run.sh time 3024 1964 0.4 24`, balanced, medians of three alternated runs, measured on the
+  integration branch = main + the open PRs, as the tool does not run on main, #85): mean over the 17 scenes march
+  **1.308 -> 0.932 ms**, dome **0.363 -> 0.271**, total **1.857 -> 1.389** (every scene faster: noon_toward 2.264 -> 1.659,
+  noon_up 1.288 -> 1.010). Reference against itself: 0.020 ms march, 0.028 total at most. The bit's own test costs nothing
+  measurable (bit clear 0.915 ms march, bit set 1.320, the old 1.307). `run.sh png` (1280x832): the 17 PNGs byte-identical
+  to the old code, with the bit clear and set.
+- In game (2560x1440 fullscreen, `sophie` hilltop 1265.9,111,1049.8 yaw -107.7 pitch -15, noon, `clearDays=0`, coherent
+  weather off; `mcbench.ab` 6 x 20 s alternating the bit): GPU per frame **7.221 / 7.250 / 7.259 ms** against
+  **7.904 / 7.941 / 7.893** with the bit, median **-0.65 ms** (the frame stayed on the 120 Hz cap, 8.33 ms, in both).
+  Frozen-cloud shots new / bit / new, 8 s apart: the bit-vs-new difference (mean 0.84 / 255) looks like the new-vs-new
+  one (0.50 / 255): speckle at terrain edges, no cloud shape. Motion not looked at.
+- Tried and reverted (offline, same method; all PNGs identical): a paired coarse max map of the weather field to skip
+  empty air (next step 1 below) **+0.064 ms** march: the extra fetch costs more than the steps it skips; an analytic cutoff
+  of the empty tail above the cumulus **+0.065**; an out-of-line sequential light fallback on top of this change
+  **+0.044**; a three-step light specialisation **-0.025** (noise). A step cap growing from 24 to 48 blocks between 500 and
+  2500 blocks saved **0.211** ms but changed 15 of 17 scenes (horizon_sunset: 15.7 % of pixels, up to 45 / 255): not kept.
+
 ## M3.3 Status (2026-10-08 11:40, resumed session, merged in m3-int) - DONE
 
 Run 4 (`bench-results/20261008-112734-m33c-4`, jar 2f215b7, **battery**, in-session so valid as A/B; `abprice.py`): 24 interleaved
@@ -247,11 +338,20 @@ render3dHud -> ShadePost.beforeHand hooks:
 | `.density` / `.detail` | 1 / 1 | extinction / fine detail multipliers |
 | `.altitudeScale` | 4 | blocks -> metres of the sky model's air for the light the layer gets (sunset light lingers on the clouds) |
 | `.octaveWeight` / `.octaveExtinction` / `.skyExtinction` / `.sunsetFill` / `.apSunset` / `.lightStep` / `.odStep` / `.odMin` | 0.68 / 0.48 / 0.2 / 0.4 / 1.5 / 4 / 2.5 / 0.5 | art and sampling knobs (see CloudParams) |
+| `.stormRelief` | 1 (live, 0..1) | the rain's and the storm's deck with dark masses and lighter seams ("Storm bases" below); 0 = the evenly lit deck |
+| `.stormDeck` / `.stormHorizon` / `.stormCells` | 0 / 0 / 0 (live, 0..1) | the storm sky ("Storm sky" below), off by default: more contrast under the rain's deck / its far underside lighter low over the horizon / the thunder's deck in light and dark areas. At 0 the deck is the one of before, and no pipeline holds their code |
 | `.withDh` | true | with Distant Horizons (which sets the Clouds option OFF) the volumetric clouds still draw |
 | `.log` / `.gpuTimer` | false | a log line every 2 s (weather, sizes, light; with the timer: GPU ms per pass, upper bounds) |
 
 ## 4. How it works (short)
 
+- **Coherent weather** (2026-12, `mcopt.shade.clouds.coherent`, live, default true; CPU only, `CloudWeather`): the daily
+  weather follows the game's. The clouds gather over the 3 minutes before rain (single player only: the world's rain timer,
+  which servers don't send) to a nearly closed sky (coverage 0.95) and break up over 150 s after it (0.95 / 0.81 at 20 / 75 s
+  after the last drop on a day whose own coverage is 0.53), instead of the deck coming out of the day's sky and going back
+  into it within seconds. The camera biome's humidity shifts the coverage (-0.25 over a desert, +0.18 over a jungle, followed
+  over 45 s) and the hour scales it (most at 14:00, least at 02:00, by 10 to 25 % with the day's warmth). Each day keeps its
+  own hashed values. false = the daily weather alone; the benchmarks and the offline preview pin it false.
 - **Slab on a curved world**: base..top (vanilla cloud height + 8 .. +150), altitude along a ray `y0 + t dy + t^2 (1 - dy^2) / 2R`
   with R = 40 000 blocks, so the layer bends down to the horizon (clouds reach it) and a high camera sees over it.
 - **Density** (blocks): the 512^2 weather map (tile 4096 blocks) gives regional coverage (r) and cumulus cells (g); with the
@@ -260,11 +360,79 @@ render3dHud -> ShadePost.beforeHand hooks:
   squared (more where the cloud is thin), a 60-block-tile octave adds detail (faded with step size); edges sharpen with
   height; wind shear leans the tops downwind. Noise is spread to ~uniform at bake time (logistic CDF with measured
   mean/deviation: `cloudpreview ... stats`), so coverage c covers about c of the sky.
-- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows),
-  4 multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver
-  lining peak (HG 0.97) + a back lobe, powder on the sunlit side, sky light from above through what is left above (one
-  sample) and bounce from below, the light at the layer from the sky model at the cloud's altitude (sunset light lingers),
-  then the moon. Aerial perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured).
+  Rain and thunder take the coverage to 1.6 (`CloudWeather.RAIN_COVER`): above 1 the cells merge into one continuous
+  deck, and the thinnest regions close from about 1.4, so the sky has no gaps. The blocky style with the game's cloud texture
+  keeps its own cells and today's rain light. The regional
+  coverage passes 1 only once the base does, so days without rain look the same at any Amount.
+- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows), 4
+  multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver lining peak
+  (HG 0.97, fading out as the deck closes, coverage 1 to 1.35) + a back lobe, powder on the sunlit side, sky light from
+  above through what is left above (one sample) and bounce from below (both dying out 2.5x faster in thunder, for a dark,
+  mottled base), the light at the layer from the sky model at the cloud's altitude (sunset light lingers), then the moon. Aerial
+  perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured; shorter in rain,
+  except under a closed deck, which has no clear sky behind it).
+- **Storm bases** (2026-12, `mcopt.shade.clouds.stormRelief`, live, default 1): at coverage 1.6 every column of the rain's deck
+  is thick, so its underside showed only the light from below (`ambBottom`, the same everywhere) and read as one flat grey
+  sheet. With rain (`wind.w` = `CloudWeather.storm` x the option: 0.75 in rain, 1 in thunder, rising before the rain) a base
+  loses up to 85 % of that light where much cloud stands above it (`cloudSampleLight`: the share of a full column above the
+  sample, half from the column's shape, half from the sample's own density, none under 0.15 and all from 0.55): dark masses
+  under the cells with ragged, lighter seams between them, which keep the brightness the flat deck had. Sky looking up in a
+  thunderstorm, picture luma p10 / p50 / p90: 54 / 60 / 67 before, 34 / 44 / 59 now offline, and 48 / 57 / 67 against 32 /
+  42 / 64 in game. Light only: the deck's shape and opacity are untouched, and with the option at 0 or without rain the picture is the one
+  of before (0 to 7 pixels of 1 064 960 differ by one level of 255 in 17 offline scenes: the compiler's code, not the look).
+  Cost: none measured (march at 3024x1964 balanced, M1 Max, medians of 3 alternating runs before -> after: clear noon 1.66 ->
+  1.68 ms, rain 1.02 -> 1.02, thunder toward the horizon 0.99 -> 1.01, thunder looking up 0.93 -> 0.93; the runs spread
+  0.02 to 0.05). Tried and dropped: lumps hanging under the thick columns (the base rising with the billow noise): a finer,
+  more ragged underside, for 0.41 ms more march in a storm (rays cross the open pockets) and 0.11 ms on every clear day (the
+  code alone, never run); the optical depth above a base as the measure (past 10 under the whole deck: it only darkened all
+  of it); a lower rain coverage (blue holes from 1.4 down).
+- **Storm sky** (2026-12, `mcopt.shade.clouds.stormDeck`, `.stormHorizon`, `.stormCells`, live, 0..1, all 0 by default): with
+  the storm bases the rain's deck still had one tone from overhead to the horizon, and thunder only made that tone darker
+  everywhere. Three looks for it, each on its own key. Light only: the deck's shape, opacity, shadow map and march are the
+  ones of before.
+  - `stormDeck`: more contrast under the deck. One grade per ray, after the march and before the air, by what the storm
+    bases already measure (how much of the ground's bounce the ray kept, `cloudSampleLight`): the dark masses go down to
+    0.71 of their light (0.57 in thunder), the seams up to 1.37.
+  - `stormHorizon`: the closed deck's far underside (from 1100 blocks, under 11 degrees) takes the grey of the rain's haze
+    behind it: a lighter band behind the dark near bases, which gives the deck its depth.
+  - Both follow `CloudWeather.wetLook`: the rain or the thunder and, with the coherent weather, the gathering before it (up
+    to 0.62) and the breaking up after it (0.68), over 9 s up and 16 s down (`rainSoon` drops to 0 at the first drops,
+    before the rain's own level has risen: followed, the look crosses that handoff without a step).
+  - `stormCells` (x the thunder's level): the thunder's deck in broad light and dark areas instead of one even darkness.
+    One mip-filtered read of the weather map at 0.75 of its frequency, 18 blocks inside the deck where the ray enters it (a
+    place the march's jitter cannot move, and the wind carries it with the clouds): thin stretches at 2.5 to 3.4 times
+    their light with a little of the ground's bounce, cores at 0.4 to 0.7. Faded out over the lowest degrees above the
+    horizon (the fog's colour stays the deck's), from 2800 to 5000 blocks, and for a camera in or above the deck. The
+    reflection dome gets the same.
+  - Pictures, offline (1280x832, luma p10 / p50 / p90, keys at 0 -> deck + horizon -> all three): thunder looking up 30 / 41 /
+    58 -> 23 / 38 / 64 -> 21 / 46 / 80; thunder toward the horizon 52 / 82 / 133 -> 50 / 82 / 146 -> 50 / 83 / 149; rain
+    toward the horizon 88 / 99 / 150 -> 90 / 106 / 163; rain looking up 68 / 82 / 102 -> 79 / 97 / 118 (in plain rain most
+    of the underside counts as seam, so the deck gets lighter there as well as wider in range).
+    In game (M1 Max, 2706x1440, the keys switched live in one run with the clouds frozen, the sky's luma in the same
+    order): thunder toward the horizon 32 / 46 / 66 -> 28 / 47 / 69 -> 25 / 52 / 81 (its deviation 13.1 -> 15.5 -> 20.5)
+    and 31 / 46 / 67 with the keys back at 0; thunder looking up 32 / 45 / 66 -> 26 / 52 / 85 with all three; rain over a
+    lake 72 / 95 / 115 -> 77 / 102 / 124 with deck + horizon, and the same with the cells added (they need thunder); a
+    fair afternoon with all three at 1 differs from the keys at 0 by 0.61 of a level in the mean, two shots with the keys
+    at 0 by 0.56.
+  - Pipelines: the looks are code in the march and in the dome, so a pipeline is built with them or without (function
+    constant 3, `CLOUD_FC_SKY_LOOKS`: bit 0 the two wet looks, bit 1 the cells), and `CloudParams.looks` names the frame's
+    (flag bits 8-9 of `mc_clouds_render`). mcclouds.m builds a look's march, dome and lean march the first time a frame
+    needs them (`cloudLook`, `cloudLookLean`), and the warm-up compiles ahead only the looks the startup keys can reach
+    (`CloudConfig.stormLooks`): a game with the keys at 0 compiles nothing more. A look is three pipelines, about 0.55 s
+    cold on an M1 Max (march 230 ms, dome 165, lean march 145; the Metal cache emptied before each of 3 runs).
+    `tools/shade/cloudcheck.m` builds them too, so validate.sh covers them.
+  - Cost (offline, 3024x1964 balanced, M1 Max, medians of 3 alternated runs, the cloud passes' total). Keys at 0 against
+    the code of before, 28 scenes: 1.617 -> 1.619 ms (the runs spread 0.01 to 0.06), and 41 scenes' screen, dome and
+    shadow pictures pixel for pixel.
+    Deck + horizon, 11 rain, thunder, gathering and clearing scenes: 1.233 -> 1.258 (+0.025, worst +0.046). All three:
+    1.228 -> 1.296 (+0.068; worst +0.099, thunder toward the horizon; march +0.057, dome +0.010). The cells alone, 5
+    thunder scenes: 1.102 -> 1.168 (+0.066). Outside rain, thunder and the minutes around them `looks` is 0 and the frame
+    runs the pipelines of before, whatever the keys.
+  - Tried and dropped: a low, fast scud layer under the deck (ragged patches at twice the deck's wind, +0.10 ms). With the
+    clouds moving its patches smeared into streaks from the wind's vanishing point (the cloud history follows the deck's
+    wind and depth, not a second layer's), a striped band showed where the flat layer was seen edge-on at the horizon, and
+    with the clouds still the patches were flat dark cut-outs. `stormDeck` as the thunder's only look: more contrast, but
+    the dark stayed over the whole sky, which is what the cells are for.
 - **Cirrus**: one sample on a curved plane 900 blocks above the cumulus base, streaks along a fixed world axis, broad lobes.
 - **Reconstruction**: march 1/N^2 of the history pixels per frame (N = 3 balanced), Bayer-like slot order, jittered
   start (IGN + golden ratio per visit), empty air crossed at double steps on the 2D footprint, in-cloud steps limited to
@@ -339,7 +507,7 @@ Screenshots (full size JPEG) and a video: `work/release/M3-clouds-screenshots/`.
 | sunset toward the sun (`sunset_west`), dusk (`dusk`) | The best scenes: gold-lit sides, darker violet/grey bodies, orange-red undersides at dusk, god rays through the gaps. Close to Photon's look. |
 | sunset away from the sun (`sunset_east`) | Correct but dull: taupe/brown clouds against a blue-grey sky (Photon gets pinker tops here). A variant with more sky fill (`sunsetFill=0.75`, run c15) changed little; left for the art pass. |
 | night (`night`) | Moonlit grey-white cumulus with stars and the Milky Way between them. Very nice. |
-| rain, thunder (`rain`, `thunder`) | The sky closes in: dark, heavy storm bases with lighter tops, a few blue gaps. |
+| rain, thunder (`rain`, `thunder`) | The sky closes in: dark, heavy storm bases with lighter tops, a few blue gaps. (2026-12: no gaps now, rain and thunder close the sky into a deck, see section 4.) |
 | above the clouds (`above`, 380 high) | **Fixed this session**: from above, the whole deck showed as flat grey haze (the "fade into the horizon" from the afternoon only makes sense for a camera below the layer). Now: white cauliflower tops in front of the hazy ground. `clouds_above_BEFORE-fix.jpg` vs `clouds_above.jpg`. |
 | inside the cloud layer (`inside`, 250 high) | **Fixed by the WIP finished this session** (finer steps near the camera inside the layer): the checkerboard pattern on the clouds against the sky is gone; a little speckle remains on far clouds seen through near fog. `clouds_inside_BEFORE-fix.jpg` vs `clouds_inside.jpg`. |
 

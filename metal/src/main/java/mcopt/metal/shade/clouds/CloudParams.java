@@ -29,7 +29,7 @@ import org.joml.Matrix4f;
  * ShadeFrame and CloudWeather, no game types: the offline preview packs it too.
  */
 public final class CloudParams {
-	public static final int SIZE = 544;
+	public static final int SIZE = 560;
 	/** Art knobs: multiple-scattering octave weight and extinction factors, sky-light extinction (diffuse) factor. */
 	static final float OCTAVE_WEIGHT = CloudConfig.floatProperty("mcopt.shade.clouds.octaveWeight", 0.68f),
 		OCTAVE_EXTINCTION = CloudConfig.floatProperty("mcopt.shade.clouds.octaveExtinction", 0.48f),
@@ -81,6 +81,12 @@ public final class CloudParams {
 	public final float[] lightDir = new float[3];
 	public float shadowStrength;
 	public boolean sunLit;
+	/**
+	 * (storm sky) This frame's storm looks, for the pipelines built with them (clouds.metal CLOUD_FC_SKY_LOOKS, mc_clouds_render's
+	 * flag bits 8-9): bit 0 the rain deck's contrast or its lighter far underside, bit 1 the thunder's light and dark areas. 0
+	 * with the keys at their default, or in a sky without rain.
+	 */
+	int looks;
 
 	private final Matrix4f m = new Matrix4f(), inv = new Matrix4f();
 	private final float[] t = new float[3], tint = new float[3];
@@ -114,12 +120,17 @@ public final class CloudParams {
 		float camY = (float) f.cameraY;
 		put4(b, 160, this.base, this.top, camY, 1f / (2f * CURVATURE_RADIUS));
 		float storm = w.storm;
+		// (storm bases) the storm deck's relief (clouds.metal wind.w: darker bases under thick columns, lumps): with the storm
+		float relief = storm * CloudConfig.stormRelief();
+		// (overcast) 0 up to coverage 1, so no day without rain changes; 1 from 1.35, a deck closed for good. With the game's cloud
+		// texture the cells come from clouds.png and never close, so that style keeps today's rain light (closed stays 0)
+		float closed = this.vanillaCells ? 0f : smoothstep(1f, 1.35f, w.coverage);
 		float sigma = 0.15f * CloudConfig.density() * CloudConfig.sigmaScale() * (1f + 0.6f * storm); // (1.1: density live; 2026-11: x sigmaScale)
 		put4(b, 176, w.coverage, w.type, sigma, 0.78f);
 		if (this.vanillaCells) {
 			put4(b, 192, (float) wrap(f.cameraX + this.vanillaX, this.vanillaPeriodX), (float) wrap(f.cameraZ + 3.96, this.vanillaPeriodZ),
 				(float) wrap(f.cameraX + this.wind3X, NOISE_PERIOD), (float) wrap(f.cameraZ + this.wind3Z, NOISE_PERIOD));
-			put4(b, 208, this.vanillaStepX, 0f, 0f, storm); // (no cirrus: the mask is bound in place of the weather map it reads)
+			put4(b, 208, this.vanillaStepX, 0f, 0f, relief); // (no cirrus: the mask is bound in place of the weather map it reads)
 		} else {
 			// (2026-11: the weather map and the 3D noise read at cellScale / billowScale times their frequency, so they wrap that much
 			// sooner: still a whole number of tiles, no seam)
@@ -127,7 +138,7 @@ public final class CloudParams {
 			put4(b, 192, (float) wrap(f.cameraX + this.windX, wp), (float) wrap(f.cameraZ + this.windZ, wp),
 				(float) wrap(f.cameraX + this.wind3X, np), (float) wrap(f.cameraZ + this.wind3Z, np));
 			// (1.1: the cirrus on/off live, its coverage x the player's mcopt.shade.user.cirrusAmount)
-			put4(b, 208, this.windStepX, this.windStepZ, CloudConfig.cirrus() ? w.cirrus * CloudConfig.userCirrus() : 0f, storm);
+			put4(b, 208, this.windStepX, this.windStepZ, CloudConfig.cirrus() ? w.cirrus * CloudConfig.userCirrus() : 0f, relief);
 		}
 
 		// the light the layer gets: the sun until it is well below the horizon (the clouds' altitude sees it longer than the
@@ -195,7 +206,9 @@ public final class CloudParams {
 		// aerial perspective toward the sky behind: lighter while the sun is low (the clouds keep their sunset colour)
 		float lowSun = this.sunLit ? 1f - smoothstep(0.03f, 0.3f, sunY) : 0f;
 		// (FT2.10: mcopt.shade.clouds.apSunset read every frame, for look development in one session)
-		float ap = 9000f * (1f - 0.65f * f.rain) * (1f + CloudConfig.floatProperty("mcopt.shade.clouds.apSunset", AP_SUNSET) * lowSun);
+		// (overcast) rain shortens it, except under a closed deck: there is no clear sky behind to blend toward, and that blend
+		// turned the deck bluish and lit a patch near the sun
+		float ap = 9000f * (1f - 0.65f * f.rain * (1f - closed)) * (1f + CloudConfig.floatProperty("mcopt.shade.clouds.apSunset", AP_SUNSET) * lowSun);
 		put4(b, 288, CloudConfig.steps(), CloudConfig.lightSteps(), 12000f, ap); // (1.1: the steps live, uniforms of the march)
 		// cirrus: wraps in its own rotated frame (streak axis fixed in the world), so the period stays exact
 		double ca = Math.cos(CIRRUS_AXIS), sa = Math.sin(CIRRUS_AXIS);
@@ -227,12 +240,15 @@ public final class CloudParams {
 		float yRef = this.shadowRefY;
 		float relX = (float) (this.shadowOriginX - f.cameraX), relZ = (float) (this.shadowOriginZ - f.cameraZ);
 		put4(b, 320, extent, yRef, relX, relZ);
-		put4(b, 336, 0.8f, 0.12f, 0.8f, this.opacity);
+		// (overcast) the silver lining fades out as the deck closes: its HG 0.97 peak drew the sun's disc through the opaque deck
+		put4(b, 336, 0.8f, 0.12f * (1f - closed), 0.8f, this.opacity);
 		// y (FT2.10): the far clouds' bases spread (mcopt.shade.clouds.baseSpread, live: share of the layer's thickness by which a
 		// base rises with the weather map's fine fBm, from ~400 blocks out, full from ~1500; 0 = every base on the layer's floor,
 		// FT2.9; 0.25: no more stacked plates toward the sunset horizon, ft210-t13/t14)
+		// z: each update's share of the dome (CloudConfig.domeBlend). After a reset the first updates take 1/2, 1/3, ... instead:
+		// the plain mean of the marches so far, so the fresh dome's noise settles in a few updates, not at the blend's own pace
 		put4(b, 352, this.domeUpdates & 0xffff, Math.min(Math.max(CloudConfig.floatProperty("mcopt.shade.clouds.baseSpread", 0.25f), 0f), 0.6f),
-			0.4f, CloudConfig.domeSteps()); // (1.1: dome steps live)
+			Math.max(CloudConfig.domeBlend(), 1f / (this.domeUpdates + 1f)), CloudConfig.domeSteps()); // (1.1: dome steps live)
 		put4(b, 368, this.frame & 0xffff, LIGHT_STEP, SEA - 6f, CloudConfig.detail()); // (1.1: detail live)
 		// the angle one march sample covers: the vertical field of view over the history's rows, times the checkerboard (M3.3: at
 		// most 3, so a 4x4 checkerboard reads the noise from the same mip levels as 3x3: the same far billows)
@@ -241,7 +257,8 @@ public final class CloudParams {
 		put4(b, 400, sl[0], ly, sl[2], this.mode);
 		// art: a low sun gets fewer, dimmer scattering octaves (more contrast: gold sunlit sides, darker bodies)
 		float low = this.sunLit ? 1f - smoothstep(0.03f, 0.3f, sunY) : 0f;
-		put4(b, 416, (OCTAVE_WEIGHT - 0.15f * low) * (1f + (mcopt.metal.shade.Look2.v("cloudOctave", 0.9f, 0.3f, 1.5f) - 1f) * kcl * (this.sunLit ? smoothstep(0.0f, 0.1f, sunY) : 0f)), OCTAVE_EXTINCTION, SKY_EXTINCTION, ShadeClouds.blocky() ? (this.vanillaCells ? 2f : 1f) : 0f);
+		// (overcast) in thunder the ambient light, from above and from below, dies out 2.5x faster in the deck, so the thick parts darken more than the thin
+		put4(b, 416, (OCTAVE_WEIGHT - 0.15f * low) * (1f + (mcopt.metal.shade.Look2.v("cloudOctave", 0.9f, 0.3f, 1.5f) - 1f) * kcl * (this.sunLit ? smoothstep(0.0f, 0.1f, sunY) : 0f)), OCTAVE_EXTINCTION, SKY_EXTINCTION * (1f + 1.5f * f.thunder), ShadeClouds.blocky() ? (this.vanillaCells ? 2f : 1f) : 0f);
 		// wind shear: the tops lean downwind by ~40 blocks over the layer (more on windy days)
 		float shear = ShadeClouds.blocky() ? 0f : 25f + 3f * w.windSpeed;
 		put4(b, 432, w.windX * shear, w.windZ * shear, OD_STEP, OD_MIN);
@@ -265,6 +282,13 @@ public final class CloudParams {
 		float kd = ShadeClouds.blocky() ? 0f : Math.min(mcopt.metal.shade.Look2.k("clouds"), 1f);
 		put4(b, 528, 1f + (mcopt.metal.shade.Look2.v("cloudDetailFreq", 1.4f, 0.5f, 3f) - 1f) * kd, mcopt.metal.shade.Look2.v("cloudCurl", 9f, 0f, 40f) * kd,
 			6.2831853f / mcopt.metal.shade.Look2.v("cloudCurlSize", 55f, 10f, 400f), 1f + (mcopt.metal.shade.Look2.v("cloudDetailMip", 0.5f, 0f, 2f) - 1f) * kd);
+		// (storm sky) the rain deck's looks, each on its own key and 0 by default: light only, the deck's shape stays. The
+		// blocky styles keep their own light. wetLook fades them in with the gathering sky and out after the rain
+		float wet = ShadeClouds.blocky() || this.vanillaCells ? 0f : w.wetLook * smoothstep(0.02f, 0.14f, w.wetLook);
+		float deck = CloudConfig.stormDeck() * wet, horizon = CloudConfig.stormHorizon() * wet * closed;
+		float cells = ShadeClouds.blocky() || this.vanillaCells ? 0f : CloudConfig.stormCells() * smoothstep(0f, 1f, f.thunder);
+		this.looks = (deck > 0f || horizon > 0f ? 1 : 0) | (cells > 0f ? 2 : 0);
+		put4(b, 544, deck, horizon, f.thunder, cells);
 		// (1.1: shadows on/off and their strength live; off = 0, the consumers read 1, ShadeClouds skips the map's pass)
 		this.shadowStrength = CloudConfig.shadows() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
 

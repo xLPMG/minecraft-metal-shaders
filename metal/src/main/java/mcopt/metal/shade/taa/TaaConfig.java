@@ -32,6 +32,8 @@ import mcopt.metal.shade.Live;
  * both live ({@link #drs()}, {@link #drsFps()}): on again, the controller starts over at the start scale; a new target
  * retargets it (ShadeTaa.jitter).</li>
  * <li>{@code mcopt.shade.taaMode} (preset's): responsive | stable (history weight and clip box). (1.1) live ({@link #stable()}).</li>
+ * <li>{@code mcopt.shade.taa.stillCycle} (1): on a still camera the history spans the jitter cycle and a clip takes a few
+ * frames, at reduced render scales (0 = as up to 2.0.1). Live ({@link #stillCycle()}).</li>
  * <li>{@code mcopt.shade.sharpen}: sharpening strength 0..1 (default by scale: 0.25 native .. 0.4 at 0.67x). (1.1) live.</li>
  * <li>{@code mcopt.shade.mipBias} (true): sharper texture mips at reduced scale (log2 scale), like native.</li>
  * <li>{@code mcopt.shade.taaDebug} (0): 1 history age, 2 rejection (red clip, green disocclusion, blue off-screen), 3 no history, 4 reprojection check (unclipped history 50/50 over the current frame).</li>
@@ -143,6 +145,54 @@ public final class TaaConfig {
 		return stable() ? 0.08f : 0.12f;
 	}
 
+	/**
+	 * live: mcopt.shade.taa.stillCycle (default 1; 0 = as up to 2.0.1; between: a mix): on a still camera the resolve follows the
+	 * jitter cycle, see {@link #alphaMin(int, int)} and {@link #stillSoft}. One frame samples only scale^2 of the output's pixels,
+	 * and the jitter takes 8 / scale^2 frames (phases) to visit them all: 12 at 0.8, 18 at 0.67, 26 at 0.55. Below ~0.8 the
+	 * resolve neither averaged a whole cycle (alphaMin keeps ~12 frames) nor could it trust one frame's clip box, and still pixels
+	 * with detail finer than an input pixel (far terraces, leaves, fences) blinked once per cycle, ~5 times a second (TAAU.md,
+	 * "The still picture rippled").
+	 */
+	public static float stillCycle() {
+		return Live.f("mcopt.shade.taa.stillCycle", 1f, 0f, 1f);
+	}
+
+	/**
+	 * The minimum weight of the current frame on the still pixels (taa.metal, TaaParams.still.z) of a camera that has been still
+	 * for stillFrames frames (0 = it moves), the jitter cycle being phases frames long: a running average since the camera
+	 * stopped, 1 / (stillFrames + 1), never above alphaMin (the first frames after a stop settle as before) and never below one
+	 * cycle, 1 / phases. 12 phases or fewer (scale 0.8 and up): alphaMin, as before. What moves on a still camera (an entity, a
+	 * leaf with its sway mask) keeps alphaMin.
+	 */
+	public static float alphaMin(int stillFrames, int phases) {
+		float a = alphaMin();
+		float k = stillCycle();
+		if (stillFrames <= 0 || k <= 0f) return a;
+		float lo = Math.min(a, Math.max(1f / Math.max(phases, 1), 1f / (stillFrames + 1f)));
+		return a + (lo - a) * k;
+	}
+
+	/**
+	 * The share of a clip (and of its boost) that a still pixel holds back each frame (taa.metal, TaaParams.still.x): 1 - sqrt(8 /
+	 * phases), about 1 - scale: 0 at native (the whole clip at once, as before), 0.18 at 0.8, 0.33 at 0.67, 0.45 at 0.55, at most
+	 * 0.5 (32 phases). So a rejection has to last a few frames, which a real change does and one jitter phase's miss does not. It
+	 * comes in over the first cycle after the camera stops. A larger share calms more and takes a change of light longer (TAAU.md).
+	 */
+	public static float stillSoft(int stillFrames, int phases) {
+		if (stillFrames <= 0) return 0f;
+		int n = Math.max(phases, 8);
+		return stillCycle() * (1f - (float) Math.sqrt(8.0 / n)) * Math.min(1f, stillFrames / (float) n);
+	}
+
+	/**
+	 * The age a still pixel is kept at while its depth has two layers (an edge, or a surface that came or went in the last frames: a
+	 * mob that walked on, a block broken; taa.metal, TaaParams.still.y): the one whose running average weighs alphaMin. Such a
+	 * pixel settles at a moving pixel's pace and gets the whole clip, as before.
+	 */
+	public static float stillAge() {
+		return 1f / alphaMin() - 1f;
+	}
+
 	/** Floor of the current frame's weight on moving pixels (full from 0.5 px/frame; Responsive 0.25, Stable 0.18): keeps texture detail in motion. */
 	public static float motionAlpha() {
 		return stable() ? 0.18f : 0.25f;
@@ -189,7 +239,17 @@ public final class TaaConfig {
 
 	/** taa.metal as ShadeTaa compiles it ((FT2.8) -Dmcopt.shade.taaCompressTaps=true: the history's Catmull-Rom on compressed taps). */
 	public static String source() {
-		return (Boolean.getBoolean("mcopt.shade.taaCompressTaps") ? "" : "#define TAA_LINEAR_HISTORY\n") + mcopt.metal.shade.ShadeMsl.resource("taa.metal");
+		// (DH smear fix from #82, mcopt.shade.dh.taaFix, default on with Distant Horizons; .taaRef = assumed LOD distance in blocks, 250)
+		String dh = "";
+		if (mcopt.metal.DhCompat.loaded() && !"false".equals(System.getProperty("mcopt.shade.dh.taaFix"))) {
+			float ref = 250f;
+			try {
+				ref = Float.parseFloat(System.getProperty("mcopt.shade.dh.taaRef", "250"));
+			} catch (NumberFormatException ignored) {
+			}
+			dh = "#define TAA_DH_SKY " + Math.clamp(ref, 20f, 4000f) + "\n";
+		}
+		return dh + (Boolean.getBoolean("mcopt.shade.taaCompressTaps") ? "" : "#define TAA_LINEAR_HISTORY\n") + mcopt.metal.shade.ShadeMsl.resource("taa.metal");
 	}
 
 	/**

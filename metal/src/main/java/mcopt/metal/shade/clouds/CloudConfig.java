@@ -35,7 +35,7 @@ import mcopt.metal.shade.Shade;
  * <li>{@code mcopt.shade.clouds.shadows} (true) / {@code .shadowStrength} (0.8): cloud shadows on terrain, water and
  * god rays.</li>
  * <li>{@code mcopt.shade.clouds.dome} (true): the reflection dome (clouds in water reflections of directions off
- * screen), {@code .domeSteps} (P 8, B 10, Q 12, U 16).</li>
+ * screen), {@code .domeSteps} (P 8, B 10, Q 12, U 16), {@code .domeBlend} (0.15: each update's share of it).</li>
  * <li>{@code mcopt.shade.clouds.cirrus} (true): the high cirrus layer.</li>
  * <li>{@code mcopt.shade.clouds.base} / {@code .thickness}: the cumulus layer (default: vanilla's cloud height + 8, 150
  * blocks thick).</li>
@@ -45,6 +45,9 @@ import mcopt.metal.shade.Shade;
  * <li>{@code mcopt.shade.clouds.density} (1), {@code .detail} (1): extinction and fine-detail multipliers.</li>
  * <li>(1.1, live) {@code mcopt.shade.user.cloudCoverage} (0: -0.5..0.5 on the day's coverage), {@code .cloudType} (-1 = the
  * day's), {@code .cloudBrightness} (1), {@code .cloudOpacity} (1), {@code .cirrusAmount} (1): the player's cloud settings.</li>
+ * <li>(live) {@code mcopt.shade.user.clearDays} (0.35, 0..1): the share of days (and their nights) that are clear.</li>
+ * <li>(live) {@code mcopt.shade.clouds.coherent} (true): the daily weather follows the game's (clouds gather before rain and
+ * break up after it); {@code .stormRelief} (1, 0..1): the rain's deck with dark masses and lighter seams (0 = evenly lit).</li>
  * <li>{@code mcopt.shade.clouds.gpuTimer} (false) / {@code .log} (false): a log line every 2 s with the passes' GPU ms and
  * the weather.</li>
  * </ul>
@@ -225,6 +228,20 @@ public final class CloudConfig {
 	}
 
 	/**
+	 * live: mcopt.shade.clouds.domeBlend, the share of the reflection dome that each update's march replaces (0.05..1; 0.4 = up
+	 * to 2.0.1). One march of the dome is noisy: few samples per texel, their offsets drawn again at every update. At 0.4 each
+	 * update moved a texel by up to 40 % of that noise, and the clouds mirrored in the water blinked at the dome's cadence
+	 * wherever the water reads the dome (the mirrored sky off screen, and far water always). At 0.15 the jumps fall below what
+	 * shows (CLOUDS.md, "The reflection dome blinked") for the same GPU time; the dome follows a change over ~6 updates
+	 * (~50 frames at performance / balanced) instead of ~2.
+	 */
+	public static float domeBlend() {
+		return Live.f("mcopt.shade.clouds.domeBlend", DOME_BLEND, 0.05f, 1f);
+	}
+
+	static final float DOME_BLEND = 0.15f;
+
+	/**
 	 * (1.1) live: mcopt.shade.clouds.scale, the history's resolution relative to the output ({@link #SCALE}: the preset's,
 	 * 0.2..1). A change resizes the targets (CloudNative.size), which drops the history, as dev bit 4096 already did.
 	 */
@@ -268,6 +285,27 @@ public final class CloudConfig {
 		return Live.f("mcopt.shade.user.cloudOpacity", 1f, 0f, 1f);
 	}
 
+	/**
+	 * (clear skies) live: mcopt.shade.user.clearDays (0.35, 0..1), the share of days that are clear: none or a few small, flat
+	 * cumulus, no altocumulus, thinner cirrus (CloudWeather), and its night clear too, where the aurora's likelier
+	 * (dims.AuroraNights; 35%: enough clear nights that 70% of the auroras fall on them with 30% of them left starry). Which
+	 * days is hashed from the day number, so a day keeps its sky. 0 = only the daily weather's own spread (no day goes clear)
+	 * and the aurora's nights as before.
+	 */
+	public static float clearDays() {
+		return Live.f("mcopt.shade.user.clearDays", 0.35f, 0f, 1f);
+	}
+
+	/**
+	 * (coherent weather) live: mcopt.shade.clouds.coherent (true): the daily weather follows the game's. The clouds gather
+	 * before the rain (single player, where the world's rain timer is known) and break up slowly after it, dry biomes get
+	 * clearer skies and humid ones cloudier, and the clouds build through the day and thin out at night (CloudWeather). false =
+	 * the daily weather alone, as before (the benchmarks and the offline preview pin it: their results stay comparable).
+	 */
+	public static boolean coherent() {
+		return Live.b("mcopt.shade.clouds.coherent", true);
+	}
+
 	/** (1.1) live, new: mcopt.shade.user.cirrusAmount (1, 0..2): a multiplier on the cirrus layer's coverage. */
 	public static float userCirrus() {
 		return Live.f("mcopt.shade.user.cirrusAmount", 1f, 0f, 2f);
@@ -297,6 +335,50 @@ public final class CloudConfig {
 	/** live: mcopt.shade.clouds.photonLight, Photon's octaves blended in (0 = M3's multiple scattering, 1 = Photon's, 0..1). */
 	public static float photonLight() {
 		return Live.f("mcopt.shade.clouds.photonLight", PHOTON_LIGHT, 0f, 1f);
+	}
+
+	/**
+	 * (storm bases) live: mcopt.shade.clouds.stormRelief (1, 0..1): how much of the storm deck's relief shows (clouds.metal
+	 * CLOUD_STORM_*: darker bases where much cloud stands above, lighter seams between them). 0 = the flat, evenly lit deck of
+	 * before.
+	 */
+	public static float stormRelief() {
+		return Live.f("mcopt.shade.clouds.stormRelief", 1f, 0f, 1f);
+	}
+
+	/**
+	 * (storm sky) live: mcopt.shade.clouds.stormDeck (0, 0..1): more contrast under the rain's deck, its dark masses darker and
+	 * its seams lighter (clouds.metal storm.x), from the minutes before the rain to the ones after it. 0 = the deck of before.
+	 */
+	public static float stormDeck() {
+		return Live.f("mcopt.shade.clouds.stormDeck", 0f, 0f, 1f);
+	}
+
+	/**
+	 * (storm sky) live: mcopt.shade.clouds.stormHorizon (0, 0..1): the closed deck's far underside lightens toward the rain
+	 * haze's colour low over the horizon (clouds.metal storm.y). 0 = as before.
+	 */
+	public static float stormHorizon() {
+		return Live.f("mcopt.shade.clouds.stormHorizon", 0f, 0f, 1f);
+	}
+
+	/**
+	 * (storm sky) live: mcopt.shade.clouds.stormCells (0, 0..1): the thunder's deck in broad light and dark areas instead of one
+	 * even darkness (clouds.metal cloudStormCellLight). 0 = as before.
+	 */
+	public static float stormCells() {
+		return Live.f("mcopt.shade.clouds.stormCells", 0f, 0f, 1f);
+	}
+
+	/**
+	 * (storm sky) The storm looks (CloudParams.looks, 1..3) the three keys as they are now can lead to, bit n for look n: the
+	 * pipelines warmUp compiles ahead. With the keys at 0 that is none, and no game without them compiles any; a key switched on
+	 * while playing has its pipelines built on the first frame that needs them (mcclouds.m cloudLook).
+	 */
+	static int stormLooks() {
+		boolean wet = stormDeck() > 0f || stormHorizon() > 0f, cells = stormCells() > 0f;
+		// (the thunder's first seconds can run ahead of the deck's own looks: cells alone, look 2, even with the others on)
+		return (wet ? 1 << 1 : 0) | (cells ? 1 << 2 : 0) | (wet && cells ? 1 << 3 : 0);
 	}
 
 	/** live: mcopt.shade.clouds.sigmaScale, the cumulus extinction x this under the player's density (1 = M3, 0.25..4). */
@@ -390,7 +472,9 @@ public final class CloudConfig {
 		// (FT2.12) diagnosis: shadeFogAir2 without its aerial blend toward the sky behind
 		DEV_NO_AP = 4194304,
 		// (FT2.12) FT2.11's aerial blend toward the sky behind with its glow around the sun: set while mcopt.shade.aerialSun is true
-		DEV_AP_SUN = 8388608;
+		DEV_AP_SUN = 8388608,
+		// (2026-12-05) the march's light fetches issued ahead of the density test inside a cloud, as before light-after-hit (pricing; uses free bit 64 to stay under IEEE-754 float's 2^24 exact-int ceiling)
+		DEV_PRE_LIGHT = 64;
 	/**
 	 * (FT2.12) mcopt.shade.aerialSun (false; read every frame): true = FT2.11, the land within the render distance blends toward the
 	 * sky behind it with that sky's glow around the sun, unshadowed (a sun set behind a mountain glowed orange through it).
@@ -532,10 +616,11 @@ public final class CloudConfig {
 	public static void warmUp(long ctx) {
 		long lib = mcopt.metal.shade.ShadeCompile.library(ctx, source());
 		try {
-			int failed = CloudNative.warm(ctx, lib);
+			int looks = stormLooks();
+			int failed = CloudNative.warm(ctx, lib, looks);
 			if (failed != 0) throw new IllegalStateException(failed + " cloud pipelines failed");
 			// (v12-opt) and the specialized march and resolves for the startup settings (ShadeClouds.init builds the same)
-			if (LEAN_PASSES) CloudNative.warmLean(ctx, lib, devBits(), modeBits(), ShadeClouds.leanStyle());
+			if (LEAN_PASSES) CloudNative.warmLean(ctx, lib, devBits(), modeBits(), ShadeClouds.leanStyle(), looks);
 		} finally {
 			mcopt.metal.MetalBridge.release(lib);
 		}

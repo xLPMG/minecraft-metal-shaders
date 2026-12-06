@@ -221,7 +221,8 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		half3 wetAlbedo = albedo;
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
-		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl));
+		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
+			shadeLook2Near(p, sl), p);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
@@ -258,12 +259,19 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			if (sl.user3.z > 0.0 && max3(F0.r,F0.g,F0.b) > 0.0) {
 				float rough = max((1.0-materialS.r)*(1.0-materialS.r), 0.045);
 				float3 N = float3(materialN), V = normalize(p-shadeEye(sf.invViewProj));
+				if (dot(N, -V) < 0.0) N = -N; // double-sided foliage / thin quads
 				float nv = saturate(dot(N,-V));
 				float3 F = F0 + (1.0-F0)*pow(1.0-nv,5.0);
 				float3 R = reflect(V,N);
 				float3 env = mix(shadeSkyLookup(float3(R.x,max(R.y,0.0),R.z),skyLut,skyLutSmplr,sf),
 				    sf.ambientSky.rgb, saturate(rough*1.6));
 				float open = float(shadeSkyCurve(skyLight));
+				// Off-screen cloud reflections on glossy PBR surfaces (roughness-attenuated, cave-safe via open).
+				if (!dims && R.y > 0.005 && open > 0.001) {
+					float4 dc = shadeCloudsDome(R, sl, sr.cloudDome);
+					float cloudW = (1.0 - smoothstep(0.15, 0.75, rough)) * saturate(open);
+					env = mix(env, env * dc.a + dc.rgb, cloudW);
+				}
 				// Nether/End have their own ambient environment, even with zero vanilla skylight.
 				if (dims) env = mix(sf.ambientGround.rgb,sf.ambientSky.rgb,saturate(R.y*0.5+0.5));
 				else env = mix(sf.ambientGround.rgb,env,smoothstep(-0.15,0.15,R.y))*open;
@@ -467,9 +475,29 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	dv *= mipScale;
 #ifdef SHADE_WATER
 	// (2.0.1 opt) skip block atlas sampling for ALL full-water quads (including underwater!), not just LEAN_ABOVE
-	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, wp))));
+	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, shadeWaterSpriteTol(pbrDu, pbrDv), wp))));
 	bool waterFull = waterSprite > 0 && wp.state.x > 0.5 && !shadeDev(sf, SHADE_DEV_NO_WATER);
 	bool skipTex = waterFull;
+#ifdef SHADE_WATER_SEAMS
+	// (OwnWaterMerge: a lake's flat faces come merged into rectangles) A seam, its colour's alpha below 0 (own_vs' mark; it draws
+	// the seam a fraction of a pixel wide over an edge where the corner of one quad lies on the side of another): the same water in
+	// the same plane as the faces beside it, where the module draws them. Its stand-in blends, a second layer would show: none there.
+	if (vertexColor.a < -0.5) {
+		if (!waterFull) {
+			discard_fragment();
+			return float4(0.0);
+		}
+		vertexColor.a = 1.0;
+	}
+	// the stand-in's texture: a rectangle carries the still sprite once over all its blocks, so by the block from the position
+	// (vanilla's mapping of a still face: u along x, v along z)
+	if (!waterFull && waterSprite == 1) {
+		float2 spriteSize = wp.still.zw - wp.still.xy;
+		uv = wp.still.xy + fract(p.xz + sf.cameraFract.xz) * spriteSize;
+		du = float2(dpx.x, dpx.z) * spriteSize * mipScale;
+		dv = float2(dpy.x, dpy.z) * spriteSize * mipScale;
+	}
+#endif
 #else
 	const bool skipTex = false;
 #endif
@@ -701,6 +729,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) wi.nFace = shadeWaterFallNormal(wi, sf, waterWaves);
 #endif
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit or dlSpec: skip shadeLit2 + dynlights when looking up from underwater!
+		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.
 		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
 		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl);
 #ifdef SHADE_COLOR_LIGHT
@@ -770,7 +799,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (water) radiance = shadeWater(float3(1.0), tint, shadeLumaH(half3(texel.rgb)), alpha, p, skyLight, shadow, skyLut, skyLutSmplr, sf).rgb;
 #endif
 #ifndef SHADE_PRICE_NONW
-		if (!water) radiance = shadeLit2(albedo, materialN, skyLight, blockLight, shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl));
+		if (!water) radiance = shadeLit2(albedo, materialN, skyLight, blockLight, shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl), p);
 #endif
 	} else
 #endif
@@ -839,6 +868,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, &sr, SO_LEAN);
 #else
 		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, nullptr, SO_LEAN);
+#endif
+#ifndef SHADE_OWN_TRANSLUCENT
+		radiance = shadeRainbowFog(radiance, p, sf, sl);
 #endif
 	}
 	float3 rgb = shadeFinish2(radiance, fogValue, sf, sl, ex);

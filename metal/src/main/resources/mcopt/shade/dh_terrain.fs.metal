@@ -157,7 +157,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	half outAlpha = in.color.a;
 	if (!overworld) {
 		// Nether / End with the dims module: the dimension's own light (shade_dims.metal), as Sodium's terrain without sky light
-		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl);
+		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, 1.0, p);
 		radiance += shadeLitDimsExtra(albedo, n, half(1.0), false, false, p, sf, sl);
 	} else {
 		// no terrain shadow map out here: direct light where the sky is open (shadeLit2 gates it by sky light), dimmed by
@@ -188,7 +188,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			albedo = half3(mix(float3(albedo), min(u * k, float3(1.0)), sl.vl.w));
 		}
 #endif
-		radiance = shadeLit2(albedo, n, sky, block, shadow, false, false, sf, sl);
+		radiance = shadeLit2(albedo, n, sky, block, shadow, false, false, sf, sl, 1.0, p);
 		// (FT2.7, audit idx 74) a lightning flash lights the LODs like the terrain (shadeWxFlash): no dark seam at the chunks' edge
 		if (sl.flash.w > 0.0) {
 			half gk = shadeSkyCurve(sky);
@@ -287,7 +287,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
 			float mh = 1.0 - saturate(dot(h, -v));
 			float spec = a2 / (dd * dd) * vis * nl * (0.0204 + 0.9796 * mh * mh * mh * mh * mh);
-			float3 glint = sf.sunColor.rgb * min(spec, 60.0) * float(smoothstep(0.15h, 0.85h, shadow)) * open * (sl.user1.x * sl.user2.x); // (1.1) as the near water's
+			// (moon glint) as the near water's: no moon road at the new moon, nor under a low moon behind the clouds
+			float3 glint = sf.sunColor.rgb * min(spec, 60.0) * float(smoothstep(0.15h, 0.85h, shadow)) * open * (sl.user1.x * sl.user2.x) // (1.1) as the near water's
+				* (shadeGlintDisc(sf) * shadeGlintClouds(sf.lightDirWorld.xyz, sl, sr.cloudDome));
 			float ba = float(in.color.a);
 			float aw = fr + (1.0 - fr) * ba;
 			radiance = (refl * fr + radiance * ba * (1.0 - fr) + glint) / max(aw, 1e-3);
@@ -295,6 +297,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		}
 #endif
 		radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);
+#ifndef SHADE_DH_TRANSLUCENT
+		radiance = shadeRainbowFog(radiance, p, sf, sl);
+#endif
 	}
 	if (shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) radiance = float3(albedo) * sf.ambientSky.xyz;
 	if (sf.flags.w == 2) radiance = (float3(n) * 0.5 + 0.5) / ex * 0.18; // debug view 2: normals

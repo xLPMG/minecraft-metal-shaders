@@ -88,14 +88,104 @@ static inline float shadeLook2Near(float3 p, constant ShadeLook &L) {
 	return L.look2a.w > 0.0 ? 1.0 - smoothstep(0.5 * L.look2a.w, L.look2a.w, length(p)) : 1.0;
 }
 
+// (fantasy style, Fantasy.java) The diffuse term of a solid surface: max(N.L, 0) with the terminator smoothed by softness 0
+// (the other styles' exact numbers) .. 1 (a smoothstep from -0.25 to 0.75 of N.L, so the day/night line of a hill is a
+// gradient and the shaded side keeps ~15 % of the light instead of none: never crushed to black).
+static inline half shadeSunShape(half nl, float softness) {
+	half base = nl > 0.0h ? (nl + half(0.08)) / half(1.08) : half(0.0);
+	return softness > 0.0 ? mix(base, half(smoothstep(-0.25, 0.75, float(nl))), half(saturate(softness))) : base;
+}
+
+// (fantasy style) The block-light curve F(b) = (2.2 b^7 + 0.55 b^2.4) / 2.75 blended toward a broader falloff (reach 0 = F):
+// a torch keeps more of its energy far from the light, so a lantern's pool is larger and softer and coloured lights read further.
+static inline half shadeBlockCurve(half block, float reach) {
+	half b7 = block * block * block; b7 = b7 * b7 * block;
+	half f = (half(2.2) * b7 + half(0.55) * pow(max(block, half(1e-3)), half(2.4))) * half(1.0 / 2.75);
+	return reach > 0.0 ? mix(f, half(pow(max(float(block), 1e-3), 2.6)), half(saturate(reach))) : f;
+}
+
+// (fantasy style) The sky's fill toward a cool violet-indigo (luminance kept) and a touch stronger, so what the sun doesn't
+// reach reads as twilight instead of grey. w = 0 in the other styles.
+static inline half3 shadeFantasyFill(half3 ambient, constant ShadeLook &L) {
+	if (L.fantasy.y <= 0.0) return ambient;
+	// A gentle violet cast, not a purple one: this multiplies the AMBIENT of every surface (terrain and entities alike),
+	// and at night the ambient is nearly all the light there is, so the previous 1.25 blue turned the whole world lilac.
+	half3 tinted = ambient * half3(0.94h, 0.96h, 1.10h);
+	return mix(ambient, tinted, half(L.fantasy.y)) * half(1.0 + 0.05 * L.fantasy.y);
+}
+
+// ---- (fantasy style) the magical effects --------------------------------------------------------------------------------
+// The iridescent rim: the light that wraps around a silhouette, its hue sliding from cyan at the grazing angle to violet
+// as the surface turns toward the eye. It is a Fresnel term on the surface's own normal against the eye's direction, so it
+// costs one dot and one pow, and it needs no texture.
+//
+// The exponent is 8, not the Schlick's 4: with 4 the whole ground plane at a grazing angle lights up (a flat plane seen
+// at 5 degrees has N.V = 0.09, and (1 - N.V)^4 = 0.7 there: the far ground would read as one violet sheet). With 8 that
+// plane reads 0.03 and only the last few degrees before a silhouette glow: a hill's edge against the sky, a wall's side.
+//
+// The hue slide is on the FRESNEL itself, not on the angle: f = 1 - (N.V)^8 is 0 facing the eye and 1 at the silhouette.
+// The cyan sits at the mid of the band (where the rim is strongest) and the violet at its ends, so the rim's edge reads
+// violet against the scene and its heart cyan: the oil-slick look, without the oil.
+//
+// strength 0 = off (the other styles: 0, and the branch costs one compare).
+// sceneLight: what the surface itself is lit by (direct + ambient + torch), before the rim is added. The rim is a fraction of
+// it, not a fixed radiance: see the note at its end.
+static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float dist, float3 sceneLight, constant ShadeLook &L) {
+	float strength = L.fantasyMagic.x;
+	if (strength <= 0.0) return float3(0.0);
+	// The rim is a CLOSE-UP effect, and it has to be bounded by distance as well as by angle. A flat ground plane running
+	// away from the eye is grazed at a tiny angle however far it goes: at 50 blocks from a 2-block eye it is lit at 2.3
+	// degrees, so N.V is 0.04, the Fresnel is 0.72 and the rim landed on the whole far field in a pale wash. That is
+	// exactly the band the height haze lives in, so it greyed the fog out and read as a violet sheet over the distance.
+	// Fading it out by 48 blocks (inside the border fog's band) keeps it on the silhouettes a player reads up close: a
+	// hill's edge, a wall's corner, the leaves against the sky.
+	float near = 1.0 - smoothstep(16.0, 48.0, dist);
+	if (near <= 0.0) return float3(0.0);
+	float3 v = normalize(-viewDir);
+	half nv = half(saturate(dot(float3(n), v)));
+	// f = (1 - N.V)^8: 0 facing the eye, 1 at the silhouette, and near 0 over a whole plane at a grazing angle
+	float f = pow(1.0 - float(nv), 8.0);
+	// The rim only exists in the last sliver before the silhouette: a hard cut below 0.55 of the Fresnel keeps it off the
+	// broad shallow-angle faces (a wall seen at 10 degrees) where it read as a violet wash instead of an edge.
+	float edge = smoothstep(0.55, 1.0, f);
+	if (edge <= 0.0) return float3(0.0);
+	// the hue slide: cyan in the middle of the band, violet at its edges; pulled most of the way to white, so the rim reads
+	// as a pale coloured glint rather than a saturated cyan/violet line
+	float3 cyan = float3(0.30, 0.95, 1.00);
+	float3 violet = float3(0.75, 0.40, 1.00);
+	float3 hue = mix(float3(1.0), mix(cyan, violet, saturate(f * 1.6 - 0.3)), 0.35);
+	// The sky's share: what reaches the surface is what can wrap around it (a cave has no sky to wrap). Linear in the sky
+	// light, not the display curve's: the curve would leave the rim on the lit surfaces only (shadeSkyCurve(0.5) = 0.2,
+	// and its square 0.04: nothing).
+	float gate = saturate(float(sky) * 1.2);
+	// (2026-11, Gael: "some faces are whitish and the line between blocks is white") THE RIM MUST BE LIT IN PROPORTION TO THE
+	// SCENE, because it is ADDITIVE radiance and the grade is not. `sky` above is the surface's sky ACCESS, not how bright the
+	// sky is: in the open it is 1 at midnight as much as at noon. So the rim ran at its full strength onto a scene that was
+	// nearly black, and any face seen at a grazing angle - a wall looked along, the tops in a row of blocks - had f = (1-N.V)^8
+	// near 1 and went white; turning away from it and looking at another read as if the glitch moved. The same face at noon
+	// was a pale glint because the scene behind it was bright.
+	//
+	// It is now scaled by the light the surface actually receives (the direct sun/moon term plus the ambient, already in `lit`
+	// before this is added): linear in the light, so the rim keeps its share of the image at any hour instead of its absolute
+	// radiance. A rim is a wrapped specular and reads as a FRACTION of what the surface is lit by; a fixed radiance is only
+	// right at one exposure. Capped so a torch-lit face's rim stays a glint rather than becoming a lamp.
+	float litLuma = shadeLuma(max(sceneLight, 0.0));
+	float lightK = saturate(litLuma * 6.0) * saturate(0.25 + 0.75 * gate);
+	return hue * (edge * near * gate * lightK * strength * 0.30);
+}
+
+// (fantasy) The rim needs the surface's own world position (the direction to the eye), so shadeLit2 takes it.
+//
+// p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
+// float3(0.0), and the rim is then skipped by its own guard.
 static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow, bool thin, bool foliage, constant ShadeFrame &f,
-                        constant ShadeLook &L, float look2Near = 1.0) {
+                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0)) {
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
 	half nl = half(dot(float3(n), Ld));
 	half ndl = thin ? half(0.3) + half(0.5) * abs(nl)
 		: foliage ? half(0.25) + half(0.75) * saturate(nl) + half(0.5 * L.user0.z) * saturate(-nl) // (1.1) user0.z: leaves' light through them
-		: (nl > half(0.0) ? (nl + half(0.08)) / half(1.08) : half(0.0));
+		: shadeSunShape(nl, L.fantasy.x); // (fantasy: a soft terminator; 0 = the same max(N.L, 0) as before)
 	half gate = f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
 	half3 sun = half3(f.sunColor.xyz);
 	half3 direct = sun * (ndl * shadow * gate);
@@ -105,14 +195,15 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	half3 ambient = n.y >= half(0.0) ? mix(side, half3(f.ambientSky.xyz), n.y) : mix(side, half3(f.ambientGround.xyz), -n.y);
 	half g = shadeSkyCurve(sky);
 	ambient *= g * (foliage ? half(1.0 + 0.35 * L.user0.z) : half(1.0)) * half3(L.ambientArt.rgb);
+	if (L.fantasy.y > 0.0) ambient = shadeFantasyFill(ambient, L); // (fantasy: a violet-indigo twilight fill in the shade)
 	// warm fill where the sun doesn't reach: what the sunlit ground and walls around bounce back
 	half3 fill = sun * (half(L.ambientArt.w) * (half(1.0) - shadow * saturate(nl)) * g * g * gate) * half3(L.bounce.rgb);
 	// block light: F(b) = 2.2 b^7 + 0.55 b^2.4 (normalized to 1 at b = 1), a little weaker in daylight
 	// (2.0.1 opt) outdoor pixels with block == 0 skip pow(block, 2.4) + smoothstep completely (exact in FP16)
 	half3 torch = half3(0.0h);
 	if (block > half(0.0)) {
-		half b7 = block * block * block; b7 = b7 * b7 * block;
-		half F = (half(2.2) * b7 + half(0.55) * pow(max(block, half(1e-3)), half(2.4))) * half(1.0 / 2.75);
+		// (fantasy) shadeBlockCurve: with reach 0 it returns exactly the inlined F(b) below, so the other styles are unchanged
+		half F = shadeBlockCurve(block, L.fantasy.z);
 		half day = half(saturate(f.sunDirWorld.w * 4.0 + 0.2));
 		torch = half3(f.ambientBlock.xyz) * F * (half(1.0) - half(0.25) * smoothstep(half(0.5), half(1.0), sky) * day);
 	}
@@ -146,6 +237,14 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	if ((thin || foliage) && L.look2a.x > 0.0 && !SHADE_CAMERA_UNDERWATER(f))
 		lit += float3(sun) * mix(float3(1.0), saturate(float3(albedo) / max(dot(float3(albedo), float3(0.2126, 0.7152, 0.0722)), 0.02)) , L.look2a.z)
 			* (L.look2a.x * look2Near * float(shadow * gate) * (thin ? 1.0 : 0.5));
+	// (fantasy) the iridescent rim. It is ADDITIVE: a rim is a light of its own, not a tint of the surface. It needs the
+	// fragment's own position (p), for the direction to the eye. A caller with no position passes float3(0.0), and the rim
+	// is then skipped (its direction would be degenerate).
+	if (L.fantasyMagic.x > 0.0) {
+		float3 pe = p - shadeEye(f.invViewProj); // from the eye: view bobbing moves it
+		float pe2 = dot(pe, pe);
+		if (pe2 > 1e-4) lit += shadeFantasyRim(n, pe, sky, sqrt(pe2), lit, L);
+	}
 	return lit;
 }
 
@@ -155,7 +254,7 @@ static half3 shadeLit2Direct(half3 n, half sky, half shadow, bool thin, bool fol
 	half nl = half(dot(float3(n), f.lightDirWorld.xyz));
 	half ndl = thin ? half(0.3) + half(0.5) * abs(nl)
 		: foliage ? half(0.25) + half(0.75) * saturate(nl) + half(0.5 * L.user0.z) * saturate(-nl)
-		: (nl > half(0.0) ? (nl + half(0.08)) / half(1.08) : half(0.0));
+		: shadeSunShape(nl, L.fantasy.x); // (fantasy: the same soft terminator as shadeLit2)
 	half gate = f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
 	half3 direct = half3(f.sunColor.xyz) * (ndl * shadow * gate);
 	if (SHADE_CAMERA_UNDERWATER(f)) direct *= half3(0.22h, 0.5h, 0.62h);
@@ -384,7 +483,8 @@ static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f,
 	// (FT2.10) what the cave air scatters instead: neutral grey at a share of the minimum cave light (L.eye.x, BSL's "minimum light
 	// x 0.5" fog colour, Photon's faint dark cave fog), so far walls fade into the cave's darkness, never into a tint
 	float cave = (1.0 - airSun) * L.eye.x * f.ambientBlock.w;
-	return w * (tauR * sR + tauM * sM) + (1.0 - T) * cave;
+	float3 inscatter = w * (tauR * sR + tauM * sM) + (1.0 - T) * cave;
+	return inscatter;
 }
 static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T) {
 	float3 Ssun;
@@ -396,6 +496,42 @@ static float3 shadeHazeInscatter(float3 p, constant ShadeFrame &f, constant Shad
 static float3 shadeHazeInscatter(float3 p, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T, thread float3 &Ssun) {
 	return shadeHazeInscatterFrom(p, f.cameraBlock.y + f.cameraFract.y, f, L, sunVis, T, Ssun);
 }
+
+// (fantasy style, magic; Fantasy.magic("mistGlow"), ShadeLook.fantasyMagic.y) The glowing mist: the low mist layer carries a
+// faint violet light of its own, so the air of a valley at dawn reads as lit rather than grey.
+//
+// It is a term of its OWN, added once per pixel by the final pass to the air between the camera and the surface
+// (shade_post.metal shadeFinalScene). The first version of this effect ran inside shadeHazeInscatterFrom above, which
+// every lit surface's own haze calls: there it added its light to the haze of every surface in the world and tinted the
+// whole scene blue. Here it can only ever touch the pixel being drawn, and only as light.
+//
+// Bounded in distance, faded out by 80 blocks: an emissive medium's glow grows with the mist along the ray, so left
+// unbounded it would lay a violet sheet over the far field (the same failure the rim had before its distance gate).
+// The near band is also where the player stands, which is the effect wanted: mist around the body, not over the horizon.
+static inline float3 shadeFantasyMistGlow(float3 p, constant ShadeFrame &f, constant ShadeLook &L) {
+	float strength = L.fantasyMagic.y;
+	if (strength <= 0.0) return float3(0.0);
+	float t = length(p);
+	if (t < 1e-3) return float3(0.0);
+	float3 v = p / max(t, 1e-4);
+	float yc = f.cameraBlock.y + f.cameraFract.y;
+	// The mist's optical depth along this ray, in the fog's own closed form (L.fogM: x sigma, y scale height, z base y):
+	// the glow exists only where the mist is, so it gathers in the low ground the layer sits on and vanishes above it.
+	float dM = shadeLayerDepth(yc, v.y, t, L.fogM.z, L.fogM.y);
+	// Saturating in the optical depth: a thin veil glows more per unit than a dense wall right in front of the eye.
+	// x12 lifts the layer's (deliberately low) density into a visible band; the strength knob scales the rest.
+	float mist = 1.0 - exp(-L.fogM.x * dM * 12.0);
+	float near = 1.0 - smoothstep(24.0, 80.0, t);
+	// a violet-white, the fantasy shade: it must read as light IN the air, never as a filter over the image
+	return float3(0.52, 0.66, 1.05) * (strength * mist * near * 0.15);
+}
+
+// (fantasy style, magic; Fantasy.magic("motes")) The blue motes now live in the FOG MARCH (fog.metal fogMoteGlow): they are
+// points of light inside the medium, found by the same march that integrates it, so the fog in front of a mote dims it, the
+// fog around it scatters its light, and the bloom chain picks up the bright ones with the rest of the scene. The version
+// this replaces marched the view ray here, in the final pass, and added the result to the already tone-mapped pixel: it could
+// not be occluded by a bank, did not feed the bloom, and kept a hard-coded copy of the fog's weather map, frequency and
+// coverage. Nothing of it is left here, and the shader is the smaller for it.
 
 // Air fog for lit surfaces (pre-exposure radiance): M1's aerial blend into the sky behind (sky-view LUT), then the local
 // haze and mist, then a chunk-shaped border fog into the sky's horizon (vanilla render distance only: when another mod
@@ -648,7 +784,7 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		sky += sunLight * max(aureole, 0.0) * above;
 		float rs = L.sunGeom.y;
 		// (2.0.1 opt) skip acos on 99.8% of sky pixels outside the sun disc neighborhood
-		if (cosA > 0.99 && L.user4.y < 0.5) {
+		if (cosA > 0.985 && L.user4.y < 0.5) {
 			float ang = acos(clamp(cosA, -1.0, 1.0));
 			float rho = ang / rs;
 			if (rho < 1.3) { // (1.2.9, issue #67) user4.y 1: Minecraft's sun draws instead (celestial.vs.metal), the aureole stays
@@ -657,13 +793,30 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 				float3 u = float3(0.40, 0.55, 0.70), v = float3(0.25, 0.20, 0.12);
 				float3 I = 1.0 - u * (1.0 - mu) - v * (1.0 - mu) * (1.0 - mu);
 				float edge = smoothstep(1.0 + w, 1.0 - w, rho);
-				sky += sunLight * (160.0 * (1.0 - 0.9 * rain)) * I * edge * above;
+				// (bigger discs) the disc is twice as wide as it was (ShadeLook.SUN_DISC): a quarter of the radiance keeps its light,
+				// and with it the bloom around it, as they were
+				sky += sunLight * (40.0 * (1.0 - 0.9 * rain)) * I * edge * above;
 			}
 		}
 	}
-	bool procedural = shadeFeature(L, SHADE_FEATURE_STARS);
-	float night = L.night.x;
-	if (procedural && dir.y > -0.03 && (night > 0.0 || dot(dir, f.moonDirWorld.xyz) > 0.999)) {
+	// (moon halo) the moon's aureole: the glow the sun has above, from the moonlight (the frame's light by night, which
+	// already fades in rain and at dusk). It follows the disc's brightness, not the light's (shadeGlintDisc: the new moon
+	// keeps 35 % of the light and shows no disc, so no halo either). L.user5.w = user.moonHalo
+	if (L.user5.w > 0.0 && f.lightDirWorld.w < 0.5) {
+		float cosM = dot(dir, f.moonDirWorld.xyz);
+		// (0.2, against the sun's 0.35: the moon's disc is dim next to its light, and a stronger glow washed its edge out)
+		float aureole = (shadeHG(cosM, 0.85) - shadeHG(cosM, 0.6)) * 0.2 * f.atmosphere.z * (1.0 - 0.7 * rain);
+		sky += f.sunColor.rgb * (max(aureole, 0.0) * L.user5.w * shadeGlintDisc(f)) * above;
+	}
+	// (pack moon) the stars and the Milky Way are the sky's own with SHADE_FEATURE_STARS (mcopt.shade.stars), the moon with
+	// user5.x == 0 (mcopt.shade.moon): a kept moon texture (celestial.fs.metal) keeps the sky's stars, hidden behind its disc
+	bool ownMoon = L.user5.x <= 0.0;
+	float night = shadeFeature(L, SHADE_FEATURE_STARS) ? L.night.x : 0.0;
+	float3 md = f.moonDirWorld.xyz;
+	float rm = L.sunGeom.z; // the sky's disc, or the kept texture's (PackMoon)
+	float cm = dot(dir, md);
+	bool atMoon = cm > 0.9 && cm > cos(rm * 1.2);
+	if (dir.y > -0.03 && (night > 0.0 || (ownMoon && atMoon))) {
 		// star space (wheels with the tilted sun path)
 		float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
 		float clear = (1.0 - rain) * above;
@@ -680,25 +833,149 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		float cover = 0.0;
 		float3 moonLight = float3(0.0);
 		// moon
-		float3 md = f.moonDirWorld.xyz;
-		float rm = L.sunGeom.z;
-		float cm = dot(dir, md);
-		if (cm > cos(rm * 1.2)) {
-			float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
-			float3 right = cross(up, md);
-			float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
-			if (dot(q, q) < 1.0) {
-				float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
-				float moonUp = smoothstep(-0.02, 0.02, md.y);
-				// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
-				// horizon at dusk, on the unlit part of the moon)
-				cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
-				moonLight = moon * 0.9 * (1.0 - 0.85 * rain);
+		if (atMoon) {
+			float moonUp = smoothstep(-0.02, 0.02, md.y);
+			if (ownMoon) {
+				float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
+				float3 right = cross(up, md);
+				float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
+				if (dot(q, q) < 1.0) {
+					float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
+					// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
+					// horizon at dusk, on the unlit part of the moon)
+					cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
+					moonLight = moon * 0.9 * (1.0 - 0.85 * rain);
+				}
+			} else {
+				// (pack moon) the kept texture's disc hides what lies behind it too; its light is the texture's (celestial.fs.metal)
+				cover = moonUp * (1.0 - smoothstep(0.9, 1.0, acos(clamp(cm, -1.0, 1.0)) / rm));
 			}
 		}
 		sky += behind * (1.0 - cover) + moonLight * cover;
 	}
 	return sky;
+}
+
+// (rainbow) The rainbow after rain (ShadeLook.user6.x: how much shows, weather.Rainbow): rgb the light the shower's drops send
+// to the eye along dir, a the share of what lies behind them that they take. The primary bow sits 42 degrees from the point
+// opposite the sun, red outside; the secondary at 52, fainter, its colours the other way round. Both a little wider than the
+// real ones (3.2 and 4.4 degrees for about 2 and 3.5): at a game's field of view the real width is a few pixels. Lit by the
+// sun's light at the ground, so the bow reddens toward sunset as the real one does. Inside the primary the drops send a pale
+// veil of the same light (fading toward the middle, rosy under the violet): the sky in the bow is lighter than the sky around
+// it. The drops are a curtain of rain as well: grey with the sky's light, it takes a share of what lies behind it, most low
+// over the horizon opposite the sun (the eye looks through the most rain there; the horizon's own haze stands in front of
+// it), less higher up and to the sides: the dark ground a bow stands out against. Rain hangs under the clouds, between the
+// eye and them, so the sky draws all of this over its clouds (sky.fs.metal). The rings' light reaches distant terrain
+// through its air fog (rainbowLand). Where the clouds' base is nearer than the shower's near edge the
+// eye reaches no drop under them, and the bow fades toward its top with the eye close under the clouds (user6.w,
+// the base's height over the eye in shower distances). The sun it stands opposite of is user6.yz, not the frame's: a
+// Minecraft day lasts twenty minutes, its sun moves 0.3 degrees a second, and a bow that followed it rose or sank by 18
+// degrees a minute, so it keeps the place it formed at (weather.Rainbow). (As it first was, added last over the land too, it
+// showed in patches against the near clouds and seemed to ride toward the player with them; behind every cloud, as it was
+// next, a clouded sky hid it; behind the near clouds only, they still covered its top.) Own code and constants. The legacy
+// colours are three bands (red, with a little of it again at the violet end, green and blue) across the bow's width t
+// (0 inside, 1 outside), faded out at both edges, the outer one sharper.
+#define SHADE_RAINBOW_GAIN 0.15 // the bow's radiance over the sun's light at the ground, at full strength and 100 % (0.20 was
+                                 // too strong next to the sky in game: 75 % of it read as the natural bow)
+#define SHADE_RAINBOW_SECOND 0.2 // the secondary bow's light over the primary's
+#define SHADE_RAINBOW_VEIL 0.12 // the pale veil inside the primary over the bow's own light
+#define SHADE_RAINBOW_CURTAIN 0.6 // the share of the light behind it the rain's curtain would take at the horizon opposite the sun, at
+                                  // 100 % (0.46 at most, 9 degrees up; 0.8 with the gain at 0.20)
+#define SHADE_RAINBOW_DARKEST 0.9 // the most of it, however high the player's amount: past 100 % the curtain darkens with the bow's light
+                                  // (the light alone, as it was, hardly showed past 100 %: the tone curve takes most of it back)
+#define SHADE_RAINBOW_GREY 0.15 // the curtain's own light over the sky's light on the ground (ShadeFrame.ambientSky), half its colour
+#define SHADE_RAINBOW_FAR 3.0 // the shower's far edge over its near one: with the clouds' base beyond it the eye reaches all of its drops
+static inline float shadeBowBand(float x) {
+	float k = saturate(1.0 - x * x);
+	return k * k;
+}
+static inline float3 shadeBowColour(float t) {
+	float3 c = float3(shadeBowBand((t - 0.80) / 0.36) + 0.18 * shadeBowBand((t - 0.06) / 0.26), shadeBowBand((t - 0.52) / 0.30),
+		1.15 * shadeBowBand((t - 0.24) / 0.30));
+	return c * (smoothstep(0.0, 0.12, t) * smoothstep(1.0, 0.93, t));
+}
+static inline float4 shadeBowProfile(float t, constant ShadeLook &L) {
+	if (L.rainbow.x <= 0.5) return float4(shadeBowColour(t), 0.0);
+	// Overlap the channel responses across the band, like a spectrum blurred by a spread of drop sizes. The weaker
+	// red response at the inner end gives violet as it overlaps blue.
+	float r = shadeBowBand((t - 0.88) / 0.47), v = shadeBowBand((t - 0.08) / 0.29);
+	float g = shadeBowBand((t - 0.55) / 0.45), b = shadeBowBand((t - 0.24) / 0.40);
+	float fade = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.89, 1.0, t));
+	// The red crest gets a narrow lift and less green overlap. Keep more of the blue trim through its outer fade,
+	// where pink reappeared as the trim fell away. Both the lift and trim ease back into the original overlap toward yellow.
+	float crest = shadeBowBand((t - 0.92) / 0.20);
+	float3 colour = float3(1.12 * r + 0.43 * v + 0.16 * crest, (0.91 * g + 0.045 * r) * (1.0 - 0.90 * crest), 0.96 * b);
+	float mask = r * fade, keep = 1.0 - mask;
+	keep *= keep;
+	return float4(colour * fade, mix(0.90 * mask, 1.0 - keep * keep, crest));
+}
+static inline float shadeRainbowCos(float3 dir, constant ShadeFrame &f, constant ShadeLook &L) {
+	// the cosine of the angle from the point opposite the bow's sun (user6.yz along the sun's path, tilted as the frame's)
+	return -dot(dir, float3(L.user6.y, L.user6.z * f.sunPath.y, L.user6.z * f.sunPath.x));
+}
+static inline float4 shadeRainbowRings(float a, constant ShadeLook &L) {
+	float t1 = (a - 39.6) / 3.2, t2 = (54.6 - a) / 4.4;
+	if (t1 > 0.0 && t1 < 1.0) return shadeBowProfile(t1, L);
+	if (t2 > 0.0 && t2 < 1.0) return shadeBowProfile(t2, L) * SHADE_RAINBOW_SECOND;
+	return float4(0.0);
+}
+static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, constant ShadeFrame &f, constant ShadeLook &L) {
+	float c = shadeRainbowCos(dir, f, L);
+	if (dir.y <= -0.2 || f.lightDirWorld.w < 0.5 || c < 0.17) return float4(0.0); // by day only
+	// the drops the eye reaches under the clouds: fewer where the clouds' base is nearer than the shower; and down to the land
+	// that hides the bow's feet (from a hill the sky shows below the horizon)
+	float reach = smoothstep(-0.2, -0.03, dir.y) * smoothstep(1.0, SHADE_RAINBOW_FAR, L.user6.w / max(dir.y, 1e-3));
+	// the curtain: within 55 degrees of the point opposite the sun (none past 80), thinner with the height, and rising out of
+	// the horizon's haze (whole from 9 degrees up: the far land fades into that haze, and stood out white against a curtain
+	// that reached down to it)
+	float dark = min(SHADE_RAINBOW_CURTAIN * L.user6.x, SHADE_RAINBOW_DARKEST) * smoothstep(0.17, 0.574, c) * (0.5 / (0.5 + max(dir.y, 0.0)))
+		* smoothstep(0.02, 0.16, dir.y) * reach;
+	float3 light = mix(f.ambientSky.rgb, float3(shadeLuma(f.ambientSky.rgb)), 0.5) * (SHADE_RAINBOW_GREY * dark);
+	// the bow: 55 .. 39 degrees, .. 15.6 with the veil inside
+	if (c < 0.574 || c > 0.963) return float4(light, dark);
+	float a = acos(c) * 57.29578;
+	float4 rings = shadeRainbowRings(a, L);
+	float3 bow = rings.rgb;
+	float veil = saturate(1.0 - (39.6 - a) / 24.0);
+	if (L.rainbow.x > 0.5) {
+		bow += SHADE_RAINBOW_VEIL * veil * veil * (1.0 - smoothstep(39.0, 41.1, a));
+		// Red light over a blue sky reads pink. At the red lobe only, trim the blue above green in the light behind
+		// the curtain. With a grey or warm background there is no blue excess to take away.
+		light.b -= max(0.0, sky.b - sky.g) * (1.0 - dark) * saturate(rings.w * L.user6.x * reach);
+	} else {
+		// the legacy veil's rosy edge under the violet, 5 degrees wide (the supernumerary bows, too fine to tell apart)
+		float edge = saturate(1.0 - (39.6 - a) / 5.0);
+		bow += SHADE_RAINBOW_VEIL * (veil * veil + float3(2.0, 1.44, 2.0) * (edge * edge)) * (1.0 - smoothstep(39.6, 42.2, a));
+	}
+	return float4(light + f.sunColor.rgb * bow * (SHADE_RAINBOW_GAIN * L.user6.x * reach), dark);
+}
+
+// (rainbowLand) The rings' light from the part of the shower in front of a distant surface. The cloud ceiling and the
+// surface both stop the ray through the drops. Added to the terrain's air fog before exposure and foreground clouds, with
+// none of the broad sky curtain or inner veil. Even with a shower starting at the eye, the first 96 blocks stay clear.
+static __attribute__((noinline)) float3 shadeRainInscatter(float3 p, constant ShadeFrame &f, constant ShadeLook &L) {
+	if (f.flags.x != SHADE_DIM_OVERWORLD || f.flags.y != 0 || f.fogColor.a >= 0.5 || f.lightDirWorld.w < 0.5
+		|| (L.clouds0.w > 0.5 && L.clouds0.x <= 0.0) || shadeAirSun(L) <= 0.0) return float3(0.0);
+	float near = L.rainbow.z;
+	float3 ray = p - shadeEye(f.invViewProj); // the same eye as the sky's, including view bobbing
+	float d2 = dot(ray, ray), start = max(96.0, near);
+	if (d2 <= start * start) return float3(0.0);
+	float invDist = rsqrt(d2);
+	float3 dir = ray * invDist;
+	if (dir.y <= -0.2) return float3(0.0);
+	float c = shadeRainbowCos(dir, f, L);
+	// Cosines of 54.6..50.2 and 42.8..39.6 degrees, rounded out so the shared ring profile owns the edges.
+	if (c < 0.57928 || c > 0.77052 || (c > 0.64012 && c < 0.73372)) return float3(0.0);
+	float d = d2 * invDist;
+	float showerEnd = min(d / max(near, 1e-3), L.user6.w / max(dir.y, 1e-3));
+	float reach = smoothstep(1.0, SHADE_RAINBOW_FAR, showerEnd) * smoothstep(-0.2, -0.03, dir.y) * smoothstep(96.0, 192.0, d);
+	if (reach <= 0.0) return float3(0.0);
+	float3 bow = shadeRainbowRings(acos(c) * 57.29578, L).rgb;
+	return f.sunColor.rgb * bow * (0.55 * SHADE_RAINBOW_GAIN * L.user6.x * L.rainbow.y * reach * shadeAirSun(L));
+}
+static inline float3 shadeRainbowFog(float3 radiance, float3 p, constant ShadeFrame &f, constant ShadeLook &L) {
+	if (L.rainbow.y <= 0.0 || L.user6.x <= 0.0) return radiance;
+	return radiance + shadeRainInscatter(p, f, L);
 }
 
 #endif

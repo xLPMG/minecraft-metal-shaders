@@ -93,6 +93,22 @@ public final class ShadePost {
 	private static final Matrix4f MOTION_PREV_VP = new Matrix4f();
 	private static final Vector4f MOTION_W = new Vector4f(), MOTION_OLD = new Vector4f();
 
+	/**
+	 * A filter over the resolved frame, before bloom and the tone map: returns a texture holding the same image with its own
+	 * treatment (the Fantasy style's painterly brush), or 0 to keep {@code scene}. Runs after the TAA resolve and the motion blur,
+	 * so it paints what will be shown; its target may be any size, the bloom and the meter follow it.
+	 */
+	public interface PostFilter {
+		long filter(Context c, long scene);
+	}
+
+	private static final List<PostFilter> POST_RESOLVE = new ArrayList<>();
+
+	/** Adds a post-resolve filter (order of registration; lower in the frame than the bloom). */
+	public static synchronized void addPostResolve(PostFilter f) {
+		POST_RESOLVE.add(f);
+	}
+
 	/** Adds a hook run before bloom and the tone map each frame (lower order first). */
 	public static synchronized void addBeforeTonemap(int order, Hook hook) {
 		BEFORE_TONEMAP.add(new Ordered(order, hook));
@@ -254,6 +270,8 @@ public final class ShadePost {
 			MetalBridge.release(bake);
 			ShadeRender.resource(0, milkyWay);
 			MetalHooks.addRedirector(0, ShadePost::redirect);
+			// (fantasy style) the painterly brush's passes: installed here and inert (nothing encoded) until the setting is on
+			ShadePainterly.install();
 			initialized = true;
 			System.out.println("[mcopt] shade: HDR post chain ready (" + ShadeConfig.describe() + "; " + mcopt.metal.shade.dims.DimsConfig.describe() + ")");
 			return true;
@@ -655,6 +673,21 @@ public final class ShadePost {
 			scene = bloomSource = blurred;
 			if (taa != null) srcU = srcV = 1f;
 		}
+		// (fantasy style) post-resolve filters: the painterly brush paints the finished frame (0 when it is off: nothing encoded)
+		if (!POST_RESOLVE.isEmpty()) {
+			Context pc = new Context(enc, encoder, scene, prev, depth, liveWidth, liveHeight, ShadeConfig.HDR_FORMAT, f, look, width, height);
+			for (PostFilter pf : List.copyOf(POST_RESOLVE)) {
+				try {
+					long filtered = pf.filter(pc, scene);
+					if (filtered != 0 && filtered != scene) {
+						scene = bloomSource = filtered;
+						srcU = srcV = 1f;
+					}
+				} catch (RuntimeException e) {
+					System.out.println("[mcopt] shade: post filter failed: " + e);
+				}
+			}
+		}
 		// the bloom pyramid follows the output image (constant under dynamic resolution)
 		if (scene != hdr[frame & 1]) sizeBloom(ShadeRender.width(scene), ShadeRender.height(scene));
 		else sizeBloom(width, height);
@@ -684,6 +717,10 @@ public final class ShadePost {
 			// U_i = w_i L_i + tent(U_i+1) down to U_1; level 0 (half size) is added in the final pass (w0 L0 + bilinear U1):
 			// one half-size pass less, the biggest one. (2.0.1 opt) For n >= 3 also fold coarsest level (i = n - 1) straight
 			// into i = n - 2 as coarser = bloomLevels[n - 1] with weight wLast (drops 1 bloom_up pass + 1 texture).
+			// (fantasy style) The magic bloom's strength: the chromatic dispersion, the hue-shifted octaves and the starburst
+			// streaks (shade_post.metal shade_bloom_up). 0 with another style: the bloom is then exactly as released.
+			float magicBloom = mcopt.metal.shade.Fantasy.style()
+				? mcopt.metal.shade.Fantasy.pct("bloomDispersion", 0.5f, 0f, 1f) : 0f;
 			if (n >= 3) {
 				float wLast = (float) Math.pow(n + bloomShift, spectrum);
 				sum += wLast;
@@ -691,7 +728,8 @@ public final class ShadePost {
 					float w = (float) Math.pow(i + 1 + bloomShift, spectrum);
 					sum += w;
 					params.clear();
-					params.putFloat(w).putFloat(i == n - 2 ? wLast : 1f).putFloat(0f).putFloat(0f).flip();
+					// z: this octave's index (1 = the first up pass: the outer octaves are the wider ones), w: the magic's strength
+					params.putFloat(w).putFloat(i == n - 2 ? wLast : 1f).putFloat(n - 1 - i).putFloat(magicBloom).flip();
 					TMP2[0] = bloomLevels[i];
 					TMP2[1] = i == n - 2 ? bloomLevels[n - 1] : bloomAccum[i + 1];
 					passPlain(psoUp, bloomAccum[i], ShadeRender.DONT_CARE, TMP2, params, false, "mcopt shade: bloom up");
@@ -701,7 +739,7 @@ public final class ShadePost {
 					float w = (float) Math.pow(i + 1 + bloomShift, spectrum);
 					sum += w;
 					params.clear();
-					params.putFloat(w).putFloat(i == n - 1 ? 0f : 1f).putFloat(0f).putFloat(0f).flip();
+					params.putFloat(w).putFloat(i == n - 1 ? 0f : 1f).putFloat(n - i).putFloat(magicBloom).flip();
 					TMP2[0] = bloomLevels[i];
 					TMP2[1] = i == n - 1 ? bloomLevels[i] : bloomAccum[i + 1];
 					passPlain(psoUp, bloomAccum[i], ShadeRender.DONT_CARE, TMP2, params, false, "mcopt shade: bloom up");

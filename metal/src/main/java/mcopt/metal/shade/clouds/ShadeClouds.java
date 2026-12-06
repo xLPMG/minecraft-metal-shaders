@@ -42,6 +42,10 @@ public final class ShadeClouds {
 	public static final boolean ON = CloudConfig.ENABLED;
 	public static final int RESOURCE_SHADOW = 12, RESOURCE_DOME = 13, RESOURCE_SCREEN = 14;
 	private static final int ERR = 4096;
+	/** The 64^3 RGBA8 noise the cumulus erode with (MTLTexture as a long; 0 when the clouds are off or not yet made). */
+	private static long noiseTexture;
+	/** The 512^2 weather map the cumulus cells come from (the fog's banks); same lifetime as noiseTexture. */
+	private static long weatherTexture;
 
 	private static long state;
 	private static boolean failed, active, wasActive;
@@ -96,9 +100,23 @@ public final class ShadeClouds {
 		}
 	}
 
-	/** Whether vanilla's clouds are replaced this frame (MetalRenderPass skips their draw). */
+	/** Whether vanilla's clouds are replaced this frame (MetalRenderPass skips its draw). */
 	public static boolean replacesVanilla() {
 		return ON && (active || userOff);
+	}
+
+	/**
+	 * The 64^3 RGBA8 noise the cumulus erode with, as a native texture handle (0 when the clouds are off, failed or not yet
+	 * made). The fog module (mcopt.metal.shade.fog) marches this same field, so a fog band and the cloud above it share their
+	 * density shapes instead of merely resembling each other: that is the whole reason the fog is not an analytic sheet.
+	 */
+	public static long noise() {
+		return active ? noiseTexture : 0L;
+	}
+
+	/** The 512^2 weather map the cumulus cells come from (0 when the clouds are off): the fog's banks are its cells. */
+	public static long weather() {
+		return active ? weatherTexture : 0L;
 	}
 
 	/** (1.1) The settings screen's "Clouds: Off" this frame (in the overworld): neither ours nor vanilla's draw. */
@@ -155,8 +173,46 @@ public final class ShadeClouds {
 		return blocky() ? 2f : 0f;
 	}
 
+	/**
+	 * (clear skies) Whether the clouds drawn follow the daily weather (its clear days): the volumetric style, or the blocky one on
+	 * the weather map's cells (no game texture). Not vanilla's, nor none. For ShadeDims (the aurora's likelier on a clear night),
+	 * which runs before update in the frame, so it doesn't read this frame's active.
+	 */
+	public static boolean followsWeather() {
+		if (!ON || failed) return false;
+		int mode = mcopt.metal.shade.ShadeSettings.clouds();
+		return mode == mcopt.metal.shade.ShadeSettings.CLOUDS_VOLUMETRIC || mode == mcopt.metal.shade.ShadeSettings.CLOUDS_BLOCKY && vanillaTried && !vanillaMask;
+	}
+
 	public static boolean blocky() {
 		return mcopt.metal.shade.ShadeSettings.clouds() == mcopt.metal.shade.ShadeSettings.CLOUDS_BLOCKY;
+	}
+
+	/**
+	 * (rainbow) The sky's coverage as of the last frame these clouds drew (CloudWeather; above 1 = the rain's deck), NaN while
+	 * they don't (vanilla's clouds, or none): for weather.Rainbow, which runs before update in the frame.
+	 */
+	public static float skyCoverage() {
+		return ON && !failed && wasActive ? WEATHER.coverage : Float.NaN;
+	}
+
+	/**
+	 * (rainbow) The cumulus layer's base (absolute y) as of the last frame these clouds drew, NaN while they don't: for the bow's
+	 * place among the clouds (ShadeLook.user6.y).
+	 */
+	public static float layerBase() {
+		return ON && !failed && wasActive ? PARAMS.base : Float.NaN;
+	}
+
+	/**
+	 * (dark nights) The share of the direct light these clouds keep from the land, on average: their shadows' strength (before the
+	 * low light's fade, CloudParams.shadowStrength) x the covered share of the sky (the coverage up to 1: the rain's deck covers
+	 * it all, and keeps covering it for the minutes it takes to break up). 0 while they don't draw or cast no shadows. As of the
+	 * last frame, for ShadeFrame.cloudShade.
+	 */
+	public static float groundShade() {
+		if (!(ON && !failed && wasActive) || !CloudConfig.shadows()) return 0f;
+		return CloudConfig.shadowStrength() * CloudConfig.userOpacity() * Math.min(Math.max(WEATHER.coverage, 0f), 1f);
 	}
 
 	/**
@@ -248,6 +304,10 @@ public final class ShadeClouds {
 			// weather and wind
 			long ticks = level.getDefaultClockTime();
 			double days = (ticks + f.partialTick) / 24000.0;
+			// (coherent weather) what the game knows: the next rain (single player only) and the camera's biome
+			boolean coherent = CloudConfig.coherent();
+			WEATHER.rainSoon = coherent ? CloudGame.rainSoon(mc, f.rain) : 0f;
+			WEATHER.biomeHumidity = coherent ? CloudGame.biomeHumidity(level, f) : CloudWeather.TEMPERATE;
 			WEATHER.update(days, f.rain, f.thunder, dt, snap, CloudConfig.SEED);
 			// (M3.3: mcopt.shade.clouds.freeze, read every frame, default false: the clouds stand still, no wind displacement at
 			// all, for look comparisons of variants shot one after another inside one session; the bench sets it)
@@ -315,7 +375,7 @@ public final class ShadeClouds {
 			p.checker = checker;
 			p.frame = frame++;
 			// (1.1: the dome live; turned on, the history drops once so the dome pass writes a fresh one: its texels are stale, or
-			// were never written when it was off from the start, and the pass blends 0.4 of a new march into them otherwise)
+			// were never written when it was off from the start, and the pass blends only a share of a new march into them otherwise)
 			boolean domeOn = CloudConfig.dome();
 			if (domeOn && !lastDome) modeChanged = true;
 			lastDome = domeOn;
@@ -343,7 +403,7 @@ public final class ShadeClouds {
 			p.pack(PACKED, f, WEATHER);
 			int flags = 2 | (p.shadowUpdate ? 1 : 0) | (domeFull ? 4 : domeSliced ? (4 | 128) : 0)
 				| (CloudConfig.GPU_TIMER ? 8 : 0) | ((mode & CloudConfig.MODE_STABLE) != 0 ? 16 : 0) | (cells ? 32 : 0)
-				| (mcopt.metal.shade.Live.b("mcopt.shade.cloudLean", true) ? 64 : 0);
+				| (mcopt.metal.shade.Live.b("mcopt.shade.cloudLean", true) ? 64 : 0) | (p.looks << 8);
 			if (!p.reset) {
 				if ((dev & CloudConfig.DEV_NO_SCREEN) != 0) flags &= ~2;   // pricing: no march / resolve (the consumers read the old history)
 				if ((dev & CloudConfig.DEV_NO_MAPS) != 0) flags &= ~(1 | 4 | 128); // pricing: no shadow map / dome pass
@@ -364,6 +424,11 @@ public final class ShadeClouds {
 			ShadeRender.resource(RESOURCE_SHADOW, MemoryUtil.memGetAddress(OUT));
 			ShadeRender.resource(RESOURCE_DOME, MemoryUtil.memGetAddress(OUT + 8));
 			ShadeRender.resource(RESOURCE_SCREEN, MemoryUtil.memGetAddress(OUT + 16));
+			// the fog module's density field: the clouds' own 3D noise and the weather map its cells come from
+			if (noiseTexture == 0) {
+				noiseTexture = CloudNative.noise(state);
+				weatherTexture = CloudNative.weather(state);
+			}
 			active = true;
 			wasActive = true;
 			// up at (or above) the cloud layer, clouds stand in front of the world too: composited before the tone map

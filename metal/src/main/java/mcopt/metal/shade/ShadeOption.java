@@ -32,8 +32,8 @@ public final class ShadeOption {
 		SLIDER, CHOICE, TOGGLE
 	}
 
-	/** A unit shown in the game's language: " bloques" / " blocks". */
-	static final String BLOCKS = "\u0000blocks";
+	/** A unit shown in the game's language: " bloques" / " blocks". Public: the fog's registry names it too. */
+	public static final String BLOCKS = "\u0000blocks";
 
 	public final String key;
 	public final Kind kind;
@@ -119,6 +119,15 @@ public final class ShadeOption {
 		return toggle(key, es, en, tipEs, tipEn, def, false);
 	}
 
+	/** On / off whose default follows something else (another option) until the player sets it. */
+	static ShadeOption toggle(String key, String es, String en, String tipEs, String tipEn, java.util.function.BooleanSupplier def) {
+		return new ShadeOption(key, Kind.TOGGLE, es, en, tipEs, tipEn, 0, 1, () -> def.getAsBoolean() ? 1 : 0, p -> Boolean.toString(p == 1), v -> {
+			String s = v.trim();
+			if (!s.equalsIgnoreCase("true") && !s.equalsIgnoreCase("false")) return Integer.MIN_VALUE;
+			return s.equalsIgnoreCase("true") ? 1 : 0;
+		}, p -> null, null, null);
+	}
+
 	/** Applies at the next start (the label says so while the choice differs from what runs). */
 	ShadeOption restart() {
 		this.restart = true;
@@ -161,6 +170,16 @@ public final class ShadeOption {
 		set(defaultPos());
 	}
 
+	/** The property's text for a position (what set() would write): the check compares it with the module's own default. */
+	String toPropForCheck() {
+		return toPropAt(this.defaultPos());
+	}
+
+	/** The property's text for any position (what set() would write for it). */
+	String toPropAt(int pos) {
+		return this.toProp.apply(clamp(pos));
+	}
+
 	/** The value's text as shown (slider: number and unit; choice: its name; toggle: on / off). */
 	public String valueText(int p) {
 		return switch (this.kind) {
@@ -200,7 +219,7 @@ public final class ShadeOption {
 	}
 
 	/** Shortest text for a float (1 -> "1", 0.25 -> "0.25"). */
-	static String fmt(float v) {
+	public static String fmt(float v) {
 		if (v == Math.rint(v) && Math.abs(v) < 1e7f) return Integer.toString((int) v);
 		String s = String.format(Locale.ROOT, "%.4f", v);
 		s = s.replaceAll("0+$", "");
