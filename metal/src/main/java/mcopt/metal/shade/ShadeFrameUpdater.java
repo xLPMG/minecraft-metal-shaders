@@ -17,6 +17,7 @@ package mcopt.metal.shade;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.frontend.FrontendCommandEncoder;
+import java.lang.ref.WeakReference;
 import mcopt.metal.MetalBridge;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -25,6 +26,8 @@ import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.FogType;
@@ -91,7 +94,8 @@ public final class ShadeFrameUpdater {
 	/**
 	 * The fog (and clear) colour under water while shading is on in the overworld (ShadeFogMixin): the light scattered in
 	 * the water toward the eye, from last frame's sun or moon and sky light, darker with depth (sky light at the eye), through
-	 * the frame's exposure and tone curve (ShadeFrame.output). Deep teal by day, near black at night. dest: sRGB, alpha kept.
+	 * the frame's exposure and tone curve (ShadeFrame.output). Deep teal by day, near black at night and in a cave's pools
+	 * (mcopt.shade.water.fogSky). dest: sRGB, alpha kept.
 	 */
 	public static void waterFog(ClientLevel level, Vector4f dest) {
 		ShadeFrame f = FRAME;
@@ -99,13 +103,39 @@ public final class ShadeFrameUpdater {
 		float[] l = f.sky.light, a = f.sky.ambientSky;
 		float sun = Math.max(f.sky.lightDir[1], 0f) * 0.5f + 0.5f;
 		float eye = f.eyeSkyLight / 15f;
-		float depth = eye / (4f - 3f * eye) * 0.85f + 0.15f;
+		// The deep water's floor of daylight (sky light 0 at the eye, 15 blocks down) came in through the surface, so it needs
+		// sky over the water: the open sea keeps it at any depth, a pool under a cave's rock has none (its sky light is 0 too,
+		// and through a cave's exposure the floor read as daylight in the water). mcopt.shade.water.fogSky (live; false =
+		// the floor everywhere, as before).
+		float open = Live.b("mcopt.shade.water.fogSky", true) ? Math.max(f.eyeSkyLight, f.waterSkyLight) / 15f : 1f;
+		float depth = eye / (4f - 3f * eye) * 0.85f + 0.15f * (open / (4f - 3f * open));
 		float[] c = {
 			(l[0] * sun * 0.02f + a[0] * 0.02f) * depth,
 			(l[1] * sun * 0.085f + a[1] * 0.07f) * depth,
 			(l[2] * sun * 0.11f + a[2] * 0.09f) * depth};
 		ShadeFrame.output(c, f.exposure, c);
 		dest.set(c[0], c[1], c[2], dest.w);
+	}
+
+	// Render thread only. The cache must not keep a disconnected world alive.
+	private static WeakReference<ClientLevel> waterLevel = new WeakReference<>(null);
+	private static long waterBlock, waterTick;
+	private static int waterSky;
+
+	/** Follow the water to its actual roof, even in flooded caves deeper than the sky-light range. */
+	private static int skyAboveWater(ClientLevel level, BlockPos start) {
+		long tick = level.getGameTime(), block = start.asLong();
+		boolean sameLevel = waterLevel.get() == level;
+		if (sameLevel && waterTick == tick && waterBlock == block) return waterSky;
+		BlockPos.MutableBlockPos p = start.mutable();
+		int top = level.getMaxY();
+		while (p.getY() <= top && level.getFluidState(p).is(FluidTags.WATER)) p.move(0, 1, 0);
+		int light = p.getY() > top ? 15 : level.getBrightness(LightLayer.SKY, p);
+		if (!sameLevel) waterLevel = new WeakReference<>(level);
+		waterTick = tick;
+		waterBlock = block;
+		waterSky = light;
+		return light;
 	}
 
 	/** Called with the matrix RenderSystem.setProjectionMatrix receives in GameRenderer.renderLevel. */
@@ -233,10 +263,13 @@ public final class ShadeFrameUpdater {
 
 		// light around the camera, brightness, night vision
 		f.eyeSkyLight = level != null ? level.getBrightness(LightLayer.SKY, camera.blockPos) : 15;
+		f.waterSkyLight = f.underwater && level != null && f.dimension == ShadeFrame.DIM_OVERWORLD
+			&& (Live.b("mcopt.shade.water.fogSky", true) || Live.b("mcopt.shade.vl.waterSky", true))
+			? skyAboveWater(level, camera.blockPos) : f.eyeSkyLight;
 		var lightmap = game.lightmapRenderState;
 		f.nightVision = lightmap.nightVisionEffectIntensity;
 		// (1.1) user.caveLight: the least light a place gets (caves; the game's Brightness option raises it too)
-		f.minAmbient = (0.0025f + 0.02f * lightmap.brightness) * Live.f(ShadeLook.U + "caveLight", 1f, 0f, 6f) + 0.25f * f.nightVision;
+		f.minAmbient = (0.0085f + 0.0175f * lightmap.brightness) * Live.f(ShadeLook.U + "caveLight", 1f, 0f, 6f) + 0.25f * f.nightVision;
 
 		if (!warnedOit && mc.gameRenderer.useImprovedTransparency()) {
 			warnedOit = true; // Sodium's OIT pipelines aren't shaded (M2): water and glass then keep vanilla's light
@@ -269,34 +302,49 @@ public final class ShadeFrameUpdater {
 			f.skyTime = f.gameTimeSeconds;
 		}
 		lastDimension = f.dimension;
+		if (mcopt.metal.shade.weather.ShadeWeather.ON) { // M3 weather: wetness, snow, wind, lightning, dry-biome factor (#107)
+			// the weather's seconds (the wind's slow wander and gusts: the foliage's lean, the rain's slant) at the level's tick
+			// rate (ShadeTicks), so they hold still under /tick freeze with the clouds and the swaying plants; started from the
+			// wall clock and wrapped every hour as that was
+			if (Double.isNaN(weatherClock)) weatherClock = (now / 1_000_000L) % 3_600_000L / 1000.0;
+			weatherClock = (weatherClock + Math.min(dt, 0.25f) * (level != null ? ShadeTicks.rate(level.tickRateManager()) : 1f)) % 3600.0;
+			mcopt.metal.shade.weather.WeatherFrame.update(level, x, y, z, f.rain, f.thunder, f.dimension == ShadeFrame.DIM_OVERWORLD, Math.min(dt, 0.25f),
+				(float) (state.gameTime / 24000L), (float) weatherClock, snap);
+		}
+		f.biomeDry = (f.dimension == ShadeFrame.DIM_OVERWORLD && mcopt.metal.shade.weather.ShadeWeather.ON)
+			? mcopt.metal.shade.weather.ShadeWeather.biomeDry() : 0f;
 		f.updateAtmosphere(Math.min(dt, 0.25f), snap);
 		if (snap) LOOK.snapExposure();
-		// M3 sky and dimensions (mcopt.shade.dims / aurora): Nether and End light, palettes and exposure; the aurora's state
-		if (mcopt.metal.shade.dims.DimsConfig.DIMS || mcopt.metal.shade.dims.DimsConfig.aurora() != 0) {
-			mcopt.metal.shade.dims.ShadeDims.update(f, level, sky, camera.blockPos, Math.min(dt, 0.25f), snap);
-		}
+		// Publish the effective dimension for entity lighting even with skydims off. ShadeDims gates the looks and aurora itself.
+		mcopt.metal.shade.dims.ShadeDims.update(f, level, sky, camera.blockPos, Math.min(dt, 0.25f), snap);
 		ShadeShadows.beforePack(camera, f);
 		LOOK.update(f, moonPhaseIndex, dt); // grades f.sky.light: before f.pack
-		if (mcopt.metal.shade.weather.ShadeWeather.ON) { // M3 weather: wetness, snow, wind, lightning (ShadeLook.wet/wind/flash)
-			mcopt.metal.shade.weather.WeatherFrame.update(level, x, y, z, f.rain, f.thunder, f.dimension == ShadeFrame.DIM_OVERWORLD, Math.min(dt, 0.25f),
-				(float) (state.gameTime / 24000L), (float) ((now / 1_000_000L) % 3_600_000L) / 1000f, snap);
-		}
 
 		// (rainbow) the shower's memory and the bow (ShadeLook.user6): the rain that falls here, the sky's coverage as of last frame
-		mcopt.metal.shade.weather.Rainbow.step(Math.min(dt, 0.25f),
+		float bowDt = Math.min(dt, 0.25f) * (level != null ? ShadeTicks.rate(level.tickRateManager()) : 1f);
+		mcopt.metal.shade.weather.Rainbow.step(bowDt,
 			mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain,
 			mcopt.metal.shade.clouds.ShadeClouds.skyCoverage(), f.sunDir.x, f.sunDir.y,
-			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap);
+			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap,
+			level == null ? 0L : level.getDefaultClockTime(), level == null ? 0f : level.getRainLevel(1f));
 
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed
 			float waterRain = mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain;
-			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain);
+			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime);
 		}
 		ShadeFoliage.frame(level, x, y, z, f.rain, f.thunder, partial); // (1.2.7) waving foliage
 		f.pack(ShadeBindings.nextSlot());
 		ShadePbr.frame();
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.publishOpen(); // (after nextSlot: this frame's slot)
+		// The DH composite mode in LOOK needs this frame's HDR availability and DH's own AA setting.
+		// PTGI begins capture inside beginWorld, after ShadePathGi.frame publishes the scene and LOOK clears the GI fields.
+		boolean hdr = ShadeConfig.HDR && !ShadeBindings.fallback();
+		if (hdr) {
+			if (!ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
+			else if (!ShadePost.active()) ShadePost.init();
+		}
+		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(hdr && ShadePost.active());
 		LOOK.pack(ShadeBindings.currentLook(), f);
 		mcopt.metal.shade.dims.ShadeDims.pack(ShadeBindings.currentLook(), ShadeBindings.currentSlot(), f);
 		if (mcopt.metal.shade.dims.ShadeXdr.active()) mcopt.metal.shade.dims.ShadeXdr.frame(Math.min(dt, 0.25f));
@@ -311,15 +359,16 @@ public final class ShadeFrameUpdater {
 		// cloudlike fog: registers its before-tonemap hook (the work happens there, on the HDR scene with the depth still live)
 		// and publishes this frame's haze scale for ShadeLook. After the clouds: it marches their noise texture.
 		if (mcopt.metal.shade.fog.ShadeFog.on() && ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.fog.ShadeFog.frame(f, LOOK);
-		// FT1: Distant Horizons' own SSAO / TAA / vanilla fade off while the shade frame runs (back to its settings otherwise)
-		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(ShadeConfig.HDR && !ShadeBindings.fallback());
 		// M3 dynamic lights: this frame's lights into their ring slot, occupancy refresh, visibility volumes (before the world)
-		if (mcopt.metal.shade.light.DynLights.ON) mcopt.metal.shade.light.DynLights.frame(ShadeBindings.ctx(), enc, camera, level, partial);
+		if (mcopt.metal.shade.light.DynLights.ON) mcopt.metal.shade.light.DynLights.frame(ShadeBindings.ctx(), enc, camera, level, partial, LOOK.caveLook() > 0f);
+		if (ShadeExperimental.PTGI) ShadePathGi.frame(ShadeBindings.ctx(), level, f); // (experimental path-traced GI)
 		ShadeLean.update(f.dimension, f.underwater); // M3.1: which lean terrain variant this frame's world pass draws with
-		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.frame(); // (v12) own terrain's shaded stage for it
+		boolean aoReader = mcopt.metal.shade.terrain.ShadeTerrain.ON
+			&& mcopt.metal.shade.terrain.ShadeTerrain.frame(hdr ? ShadeAo.requested(f) : 0);
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.weather.ShadeWeather.bakeNoise(enc);
-		if (ShadeConfig.HDR && !ShadeBindings.fallback()) ShadePost.beginWorld(encoder, enc, mc.gameRenderer.mainRenderTarget());
+		if (hdr && ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
+		ShadePost.beginAo(aoReader);
 		// (1.2.7 candidate 8) last frame's image into the reflections' panorama (what mirrors past the screen's sides); after
 		// beginWorld: ShadeResources.prevScene / prevDepth and ShadeLook.ssr are this frame's
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.water.ShadeWaterPano.update(enc, f);
@@ -334,6 +383,8 @@ public final class ShadeFrameUpdater {
 
 	/** The water's real-time clock (seconds, wrapped every 4096 s: water.metal SHADE_WATER_CLOCK_WRAP, seamless). */
 	private static double waterClock, skyClock;
+	/** The weather's seconds (WeatherFrame.update), at the level's tick rate; NaN until the first frame. */
+	private static double weatherClock = Double.NaN;
 	/** -Dmcopt.shade.waterTime=SECONDS (dev, 2026-10-08): the waves stand still at that clock (image diffs of two jars). */
 	private static final float WATER_TIME = Float.parseFloat(System.getProperty("mcopt.shade.waterTime", "-1"));
 

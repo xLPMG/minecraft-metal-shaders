@@ -53,13 +53,16 @@ struct ShadeFrame {
 	                            //      scale (mip bias log2 of it; 1 at native; M2: moves to ShadeLook.renderScale)
 	float4 cameraFract;         // 464  xyz camera position - cameraBlock, w camera height above sea level (y - 63) in blocks
 	float4 sunDirWorld;         // 480  xyz unit vector toward the sun, w = its y (sine of the sun's elevation)
-	float4 sunDirView;          // 496  xyz the same in view space, w 0
+	float4 sunDirView;          // 496  xyz the same in view space, w (moon on wet ground, mcopt.shade.wetMoon) where the moon's
+	                            //      highlight on wet ground stops, in times its light; 0 = as before (weather_surface.metal)
 	float4 moonDirWorld;        // 512  xyz unit vector toward the moon, w moon phase brightness (0 new .. 1 full)
 	float4 lightDirWorld;       // 528  xyz the light that shines and casts shadows: the sun by day, the moon by night; w 1 sun, 0 moon
 	float4 sunColor;            // 544  rgb light from lightDirWorld (sun or moon) reaching the ground: linear, pre-exposure, divided by
 	                            //      pi (a white Lambert surface facing it reflects exactly this), after the atmosphere and weather; w luminance
-	float4 ambientSky;          // 560  rgb sky light on an upward surface (irradiance / pi) at sky light 15, w 0
-	float4 ambientGround;       // 576  rgb light bounced up from the ground (irradiance / pi) on a downward surface at sky light 15, w 0
+	float4 ambientSky;          // 560  rgb sky light on an upward surface (irradiance / pi) at sky light 15, w (mcopt.shade.water.swellGlowSky)
+	                            //      how far the glow through the swell's crests follows the sky light (water.metal; 0 = as before)
+	float4 ambientGround;       // 576  rgb light bounced up from the ground (irradiance / pi) on a downward surface at sky light 15, w (mcopt.shade.
+	                            //      water.lowSkyShadow) > 0.5: water with any sky light asks the shadow map (terrain_own.metal; 0 = from 0.3 up, as before)
 	float4 ambientBlock;        // 592  rgb block light (torches) at block light 15, linear; w minimum ambient (caves; brightness option, night vision)
 	float4 fogColor;            // 608  rgb the game's fog colour (sRGB, as vanilla uses it); a how much of it to use instead of the
 	                            //      atmosphere (1 under water / in lava / powder snow, with blindness or darkness, and outside the overworld)
@@ -77,8 +80,11 @@ struct ShadeFrame {
 	float4 weather;             // 880  x rain 0..1, y thunder 0..1, z night vision 0..1, w star brightness
 	float4 jitter;              // 896  xy NDC jitter in proj this frame, zw last frame's (0 without TAA)
 	float4 atmosphere;          // 912  x sun intensity, y moon intensity, z Mie amount (haze, rain), w sky brightness multiplier
-	float4 ambientToward;       // 928  rgb sky (+ half the ground's) light on a vertical face turned toward the sun's azimuth (shadeSkyAxis), w 0
-	float4 ambientAway;         // 944  rgb the same for a vertical face turned away from it, w 0
+	float4 ambientToward;       // 928  rgb sky (+ half the ground's) light on a vertical face turned toward the sun's azimuth (shadeSkyAxis),
+	                            //      w (mcopt.shade.glowSquid) three bytes, shadeLane3: the green patches' amount, the body's opacity
+	                            //      under the world's light, the blur behind its clear body (shade_selflit.metal)
+	float4 ambientAway;         // 944  rgb the same for a vertical face turned away from it, w (mcopt.shade.glowSquid.openSky)
+	                            //      three bytes, shadeLane3: x 1 = the surface's water painted on its body only under open sky
 	int4 flags;                 // 960  x dimension (0 overworld, 1 nether / no sky, 2 end), y fog type (0 air, 1 water, 2 lava, 3 powder snow),
 	                            //      z shadows enabled (0/1), w debug mode (0 off, 1 shadow map, 2 normals, 3 lighting only)
 	int4 flags2;                // 976  x frame index (wraps), y underwater (0/1), z cascade count, w sky light at the camera (0..15)
@@ -231,10 +237,11 @@ static inline float3 shadeCurve3(float3 x) {
 }
 
 // Linear radiance (pre-exposure) -> the sRGB value the RGBA8 target stores.
-static inline float3 shadeOutput(float3 radiance, constant ShadeFrame &f) {
+static inline float3 shadeOutput(float3 radiance, constant ShadeFrame &f, float cave = 0.0) {
 	float3 c = max(radiance, 0.0);
 	float lin = shadeLuma(c);                                                         // absolute (pre-exposure) luminance
 	float rods = (1.0 - smoothstep(0.004, 0.04, lin)) * 0.55;
+	if (cave > 0.0) rods *= 1.0 - saturate(2.0 * cave);
 	c = mix(c, float3(lin) * float3(0.72, 0.88, 1.3), rods) * f.time.z;
 	float m = max(max(c.r, c.g), max(c.b, 1e-6));
 	float tm = shadeCurve(m);
@@ -508,17 +515,26 @@ static inline float3 shadeSkyLookup(float3 dir, texture2d<half> lut, sampler s, 
 
 // Air fog for lit terrain (pre-exposure): fade into the sky behind it (the LUT toward p), with vanilla's distances
 // (vanillaFog) plus a light aerial haze, so far terrain melts into the sky exactly where the sky meets the horizon.
-static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f) {
+#ifdef MCOPT_GI
+static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f,
+                                  float hazeScale = 1.0, thread float *transmission = nullptr) {
+#else
+static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f, float hazeScale = 1.0) {
+#endif
 	float haze = (1.0 - exp(-length(p) * f.fogSky.z)) * f.fogSky.w;
+	if (hazeScale < 1.0) haze *= hazeScale;
 	float a = max(vanillaFog, haze) * (1.0 - f.fogColor.a);
+#ifdef MCOPT_GI
+	if (transmission != nullptr) *transmission = shadeDev(f, SHADE_DEV_NO_FOG_LUT) || a > 0.002 ? 1.0 - a : 1.0;
+#endif
 	if (shadeDev(f, SHADE_DEV_NO_FOG_LUT)) return mix(radiance, f.horizon[4].rgb, a);
 	return a > 0.002 ? mix(radiance, shadeSkyLookup(normalize(p), lut, s, f), a) : radiance; // near the camera: no lookup
 }
 
 // Final colour of a shaded surface: exposure, tone curve, sRGB, then the game's own fog colour where it applies (water,
 // lava, blindness...; f.fogColor.a), mixed after the tone curve like vanilla mixes it into its LDR colours.
-static inline float3 shadeFinish(float3 radiance, float vanillaFog, constant ShadeFrame &f) {
-	float3 c = shadeOutput(radiance, f);
+static inline float3 shadeFinish(float3 radiance, float vanillaFog, constant ShadeFrame &f, float cave = 0.0) {
+	float3 c = shadeOutput(radiance, f, cave);
 	float a = vanillaFog * f.fogColor.a;
 	// in water the fog takes red first, then green (the fog colour is the shaded water colour, ShadeFrame.waterFog)
 	float3 t = f.flags.y == 1 ? pow(1.0 - a, float3(2.6, 1.25, 1.0)) : float3(1.0 - a);
@@ -624,8 +640,8 @@ static half shadeShadow(depth2d_array<float> map, sampler cmp, constant ShadeFra
 	float3 L = f.lightDirWorld.xyz;
 	float nl = thin ? 1.0 : dot(float3(n), L);
 	if (nl <= 0.0) return half(1.0);
-	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
-	float3 dir = thin ? L * 1.5 : float3(n) * 0.75 + L * (0.5 + 0.75 * tanT); // offset per texel of world size
+	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
+	float3 dir = thin ? L * 1.5 : float3(n) * 1.15 + L * (0.4 + 0.35 * tanT); // offset per texel of world size
 	float texelUv = f.shadowParams.x;
 	float m0, m1;
 	float near = shadeShadowCascade(map, cmp, 0u, f.shadowViewProj[0], p, dir * f.cascadeSplits.z, texelUv, 0.75, m0);
@@ -715,8 +731,8 @@ static half shadeShadowSoft(depth2d_array<float> map, sampler cmp, constant Shad
 	float3 L = f.lightDirWorld.xyz;
 	float nl = dot(float3(n), L);
 	if (nl <= 0.0) return half(1.0);
-	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
-	float3 dir = float3(n) * 0.75 + L * (0.5 + 0.75 * tanT);
+	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
+	float3 dir = float3(n) * 1.15 + L * (0.4 + 0.35 * tanT);
 	float turn = shadeNoise(pixel, f.flags2.x);
 	// the far cascade only: its texels are ~4x the near one's, so a disc of a block or two spans a few texels (cache-friendly;
 	// the near cascade's detail is what the softening removes anyway). Points it doesn't cover keep shadeShadow.

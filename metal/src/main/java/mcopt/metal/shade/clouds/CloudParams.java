@@ -29,7 +29,7 @@ import org.joml.Matrix4f;
  * ShadeFrame and CloudWeather, no game types: the offline preview packs it too.
  */
 public final class CloudParams {
-	public static final int SIZE = 560;
+	public static final int SIZE = 624;
 	/** Art knobs: multiple-scattering octave weight and extinction factors, sky-light extinction (diffuse) factor. */
 	static final float OCTAVE_WEIGHT = CloudConfig.floatProperty("mcopt.shade.clouds.octaveWeight", 0.68f),
 		OCTAVE_EXTINCTION = CloudConfig.floatProperty("mcopt.shade.clouds.octaveExtinction", 0.48f),
@@ -125,7 +125,7 @@ public final class CloudParams {
 		// (overcast) 0 up to coverage 1, so no day without rain changes; 1 from 1.35, a deck closed for good. With the game's cloud
 		// texture the cells come from clouds.png and never close, so that style keeps today's rain light (closed stays 0)
 		float closed = this.vanillaCells ? 0f : smoothstep(1f, 1.35f, w.coverage);
-		float sigma = 0.15f * CloudConfig.density() * CloudConfig.sigmaScale() * (1f + 0.6f * storm); // (1.1: density live; 2026-11: x sigmaScale)
+		float sigma = 0.15f * CloudConfig.density() * CloudConfig.sigmaScale() * w.cumulusDensity * (1f + 0.6f * storm); // (1.1: density live; 2026-11: x sigmaScale; 2026-12: x the day's)
 		put4(b, 176, w.coverage, w.type, sigma, 0.78f);
 		if (this.vanillaCells) {
 			put4(b, 192, (float) wrap(f.cameraX + this.vanillaX, this.vanillaPeriodX), (float) wrap(f.cameraZ + 3.96, this.vanillaPeriodZ),
@@ -144,13 +144,14 @@ public final class CloudParams {
 		// the light the layer gets: the sun until it is well below the horizon (the clouds' altitude sees it longer than the
 		// ground), then the moon
 		float sunY = f.sunDir.y;
+		float skyRain = f.skyRain();
 		float mid = this.base + 0.4f * (this.top - this.base);
 		this.sunLit = sunY > -0.1f;
 		if (this.sunLit) {
 			// below the horizon the colour stays that of the setting sun (the column through the planet's shadow turns pure
 			// red): the light fades out instead
 			ShadeSky.transmittanceAbove(Math.max(mid - SEA, 0f) * CloudConfig.altitudeScale() / 1000f, Math.max(sunY, 0.01f), f.mie, t); // (1.1: live)
-			float k = ShadeSky.SUN_INTENSITY * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * f.rain) * (1f - 0.5f * f.thunder);
+			float k = ShadeSky.SUN_INTENSITY * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * skyRain) * (1f - 0.5f * f.thunder);
 			// (1.2.9 look pass, Look2 clouds) the sun leaves the layer sooner below the horizon (no saturated orange deck in the blue
 			// hour), and its light gets the low sun's pink-gold tint the ground's light gets (ShadeLook, Look2.sunTint)
 			float kc = mcopt.metal.shade.Look2.k("clouds");
@@ -161,13 +162,13 @@ public final class CloudParams {
 				k *= this.sunFade;
 			}
 			float kt = mcopt.metal.shade.Look2.k("sunTint");
-			if (kt > 0f) mcopt.metal.shade.Look2.sunTint(sunY, kt * (1f - f.rain) * mcopt.metal.shade.Look2.v("cloudTint", 0.2f, 0f, 1.5f), this.tint);
+			if (kt > 0f) mcopt.metal.shade.Look2.sunTint(sunY, kt * (1f - skyRain) * mcopt.metal.shade.Look2.v("cloudTint", 0.2f, 0f, 1.5f), this.tint);
 			for (int i = 0; i < 3; i++) this.light[i] = t[i] * k * (kt > 0f ? this.tint[i] : 1f);
 			// (Look2 clouds) the low sun's light on the layer deeper gold (Photon's sunset cumulus: lit side a* +6..10, b* +22..32 against
 			// our +3..5, +9): chroma power up to cloudGold at a sun 0..14 degrees high
 			if (kc > 0f) {
 				float bell = smoothstep(-0.06f, 0.0f, sunY) * (1f - smoothstep(0.08f, 0.25f, sunY));
-				mcopt.metal.shade.Look2.chroma(this.light, 1f + (mcopt.metal.shade.Look2.v("cloudGold", 1.9f, 1f, 3f) - 1f) * bell * Math.min(kc, 1f) * (1f - f.rain));
+				mcopt.metal.shade.Look2.chroma(this.light, 1f + (mcopt.metal.shade.Look2.v("cloudGold", 1.9f, 1f, 3f) - 1f) * bell * Math.min(kc, 1f) * (1f - skyRain));
 			}
 			this.lightDir[0] = f.sunDir.x;
 			this.lightDir[1] = f.sunDir.y;
@@ -208,7 +209,7 @@ public final class CloudParams {
 		// (FT2.10: mcopt.shade.clouds.apSunset read every frame, for look development in one session)
 		// (overcast) rain shortens it, except under a closed deck: there is no clear sky behind to blend toward, and that blend
 		// turned the deck bluish and lit a patch near the sun
-		float ap = 9000f * (1f - 0.65f * f.rain * (1f - closed)) * (1f + CloudConfig.floatProperty("mcopt.shade.clouds.apSunset", AP_SUNSET) * lowSun);
+		float ap = 9000f * (1f - 0.65f * skyRain * (1f - closed)) * (1f + CloudConfig.floatProperty("mcopt.shade.clouds.apSunset", AP_SUNSET) * lowSun);
 		put4(b, 288, CloudConfig.steps(), CloudConfig.lightSteps(), 12000f, ap); // (1.1: the steps live, uniforms of the march)
 		// cirrus: wraps in its own rotated frame (streak axis fixed in the world), so the period stays exact
 		double ca = Math.cos(CIRRUS_AXIS), sa = Math.sin(CIRRUS_AXIS);
@@ -266,7 +267,7 @@ public final class CloudParams {
 		put4(b, 448, this.cellScale, this.billowScale, ShadeClouds.blocky() ? 1f : CloudConfig.edge(), CloudConfig.photonLight());
 		float altoDay = CloudConfig.altoDay();
 		float alto = ShadeClouds.blocky() || this.vanillaCells ? 0f : (altoDay >= 0f ? altoDay : w.alto) * CloudConfig.alto();
-		put4(b, 464, alto, this.top + CloudConfig.altoAbove(), CloudConfig.altoThickness(), CloudConfig.altoSigma() * CloudConfig.density());
+		put4(b, 464, alto, this.top + CloudConfig.altoAbove(), CloudConfig.altoThickness(), CloudConfig.altoSigma() * CloudConfig.density() * w.altoDensity);
 		// (2026-11) from farStart to farEnd blocks the cumulus go back to M3's edges and extinction (the long grazing steps toward the
 		// horizon sliced crisp, dense small cells into stripes)
 		float farStart = Live.f("mcopt.shade.clouds.farStart", 1200f, 100f, 20000f);
@@ -289,6 +290,21 @@ public final class CloudParams {
 		float cells = ShadeClouds.blocky() || this.vanillaCells ? 0f : CloudConfig.stormCells() * smoothstep(0f, 1f, f.thunder);
 		this.looks = (deck > 0f || horizon > 0f ? 1 : 0) | (cells > 0f ? 2 : 0);
 		put4(b, 544, deck, horizon, f.thunder, cells);
+		// (2026-12) the high sheet's shade on the cumulus: strength (0 = none; only with a sheet), the weather map's mip it is read at, the
+		// radius (blocks) of the ring of taps around the point
+		boolean shade = CloudConfig.realistic() && CloudConfig.highSheet() && !ShadeClouds.blocky() && !this.vanillaCells;
+		put4(b, 560, shade ? CloudConfig.sheetShadow() : 0f, CloudConfig.SHEET_SHADE_BLUR, CloudConfig.SHEET_SHADE_RADIUS, 0f);
+		// the curled cirrus' look (curl, filaments, size, softness)
+		put4(b, 576, CloudConfig.cirrusCurl(), CloudConfig.cirrusFilaments(), CloudConfig.cirrusSize(), CloudConfig.cirrusSoft());
+		// the high sheet (coverage, altitude, extinction, size; shape exponent, holes) and the curled cirrus' coverage and
+		// extinction (astr2.zw; 0 = none). No sheet with the blocky or vanilla styles.
+		boolean sheet = CloudConfig.realistic() && CloudConfig.highSheet() && !ShadeClouds.blocky() && !this.vanillaCells;
+		float intortus = CloudConfig.realistic() && !ShadeClouds.blocky() && !this.vanillaCells && CloudConfig.cirrusIntortus()
+			? w.cirrusCoverage * CloudConfig.userCirrus() : 0f;
+		put4(b, 592, sheet ? w.astrCoverage * CloudConfig.altoLayer() : 0f, this.base + CloudConfig.altoLayerAbove(),
+			CloudConfig.ALTO_LAYER_SIGMA * w.astrDensity * CloudConfig.altoLayerDensity(), CloudConfig.altoLayerSize());
+		put4(b, 608, CloudConfig.altoLayerSoft(), CloudConfig.altoLayerHoles(), intortus,
+			CloudConfig.CIRRUS_SIGMA * w.cirrusDensity * CloudConfig.cirrusDensity());
 		// (1.1: shadows on/off and their strength live; off = 0, the consumers read 1, ShadeClouds skips the map's pass)
 		this.shadowStrength = CloudConfig.shadows() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
 

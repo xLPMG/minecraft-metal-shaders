@@ -1,0 +1,29 @@
+{
+	"required": false,
+	"package": "mcopt.metal.mixin.ptgi",
+	"plugin": "mcopt.metal.mixin.ptgi.PtgiMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"refmap": "mcopt_metal.refmap.json",
+	"client": [
+		"PathGiKeyOptionsMixin",
+		"PathGiLevelMixin",
+		"PathGiLevelExtractorMixin",
+		"PathGiLevelRendererMixin",
+		"PathGiSkyLightMixin",
+		"PathGiEntityFrustumMixin",
+		"GiSpriteAccess",
+		"PathGiHudMixin",
+		"PathGiScreenshotMixin",
+		"PathGiDebugMixin",
+		"PathGiExplosionMixin",
+		"PathGiFireworksMixin",
+		"PathGiPlayerGeometryMixin",
+		"GiRenderTypeAccess",
+		"GiRenderSetupAccess",
+		"GiTextureBindingAccess",
+		"PathGiTitleScreenMixin"
+	],
+	"injectors": {
+		"defaultRequire": 0
+	}
+}

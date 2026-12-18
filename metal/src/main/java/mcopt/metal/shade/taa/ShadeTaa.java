@@ -156,7 +156,8 @@ public final class ShadeTaa {
 			long err = stack.nmalloc(1, 4096);
 			mcopt.metal.shade.ShadeRobust.maybeFail("taa"); // M3.3: dev-only injected failure; inert unset
 			long t0 = mcopt.metal.shade.ShadeCompile.now();
-			long taa = TaaNative.create(MetalBridge.ctx(encoder), MemoryUtil.memAddress(source), (hdrInput ? 1 : 0) | (TaaConfig.LOSSY ? 2 : 0) | (TaaConfig.DEBUG != 0 ? 4 : 0), err, 4096);
+			long taa = TaaNative.create(MetalBridge.ctx(encoder), MemoryUtil.memAddress(source), (hdrInput ? 1 : 0) | (TaaConfig.LOSSY ? 2 : 0) | (TaaConfig.DEBUG != 0 ? 4 : 0)
+				| (mcopt.metal.shade.ShadeExperimental.PTGI ? 8 : 0), err, 4096);
 			mcopt.metal.shade.ShadeCompile.setup("TAAU", t0);
 			if (taa == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
 			instance = new ShadeTaa(encoder, taa);
@@ -186,6 +187,14 @@ public final class ShadeTaa {
 	/** A retired frame's GPU start/end (seconds, host clock), from the backend: the dynamic resolution's input. */
 	public static void gpuFrame(double start, double end) {
 		DRS.frame(start, end);
+	}
+
+	/**
+	 * The whole frame's GPU time (ms) as the dynamic resolution averages it from retired frames, 0 before any; also while a
+	 * fixed resolution keeps the controller from acting. Read-only: path-traced lighting's F3 line and frame budget.
+	 */
+	public static double gpuFrameMs() {
+		return DRS.averageMs();
 	}
 
 	/** Camera.extractRenderState TAIL: this frame's scale, and the projection shifted by its sub-pixel jitter. */
@@ -387,6 +396,12 @@ public final class ShadeTaa {
 
 	private final ShadeMotion motion = new ShadeMotion();
 
+	/** Supply interpolated object translations to a denoiser while this world frame is active. */
+	public void writeEntityMotion(long destination, int capacity) {
+		if (!this.swapped || !ShadeMotion.ON) return;
+		this.motion.write(destination, capacity);
+		MemoryUtil.memPutInt(destination + 4, 1);
+	}
 	/** Movers (entities that moved since last frame) this frame, for logs. */
 	public int movers() {
 		return this.motion.count;
@@ -447,13 +462,16 @@ public final class ShadeTaa {
 			this.combined.set(this.combinedD).getToAddress(p + 240);
 			// (candidate 7) waving leaves: their wobble phases now and last frame, the camera modulo 1024 (taa.metal taaLeafSway)
 			float[] ln = mcopt.metal.shade.ShadeFoliage.leafNow(), lp = mcopt.metal.shade.ShadeFoliage.leafPrev();
-			// (only with an RGBA16F world, quality and ultra: rg11b10f, the default below them, has no alpha for the leaves' flag)
-			boolean leaf = !cut && mcopt.metal.shade.ShadeConfig.HDR_FORMAT == 115 && mcopt.metal.shade.Live.f("mcopt.shade.taa.leafMotion", 1f, 0f, 1f) > 0.5f
+			// (only with an RGBA16F world, quality and ultra: rg11b10f, the default below them, has no alpha for the leaves' flag;
+			// skip when foliage phases did not advance, e.g. /tick freeze or foliage.leaves=0, so still canopies keep stillPx)
+			boolean leafPhaseMoved = ln[0] != lp[0] || ln[1] != lp[1] || ln[2] != lp[2] || ln[3] != lp[3];
+			boolean leaf = !cut && leafPhaseMoved && mcopt.metal.shade.ShadeConfig.HDR_FORMAT == 115 && mcopt.metal.shade.Live.f("mcopt.shade.taa.leafMotion", 1f, 0f, 1f) > 0.5f
 				&& this.position != null;
 			put4(p + 304, ln[0], ln[1], ln[2], ln[3]);
 			put4(p + 320, lp[0], lp[1], lp[2], lp[3]);
 			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f, leaf ? 1f : 0f);
-			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), 0);
+			float lodStability = FIXED_FOR_DH ? mcopt.metal.shade.Live.f("mcopt.shade.dh.taaStability", 1f, 0f, 1f) : 0f;
+			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), lodStability);
 			TaaNative.resolve(this.enc, this.taa, color, depth, reactive, dst, p, PARAMS);
 		}
 		this.prevViewProj.set(this.viewProj);
@@ -475,12 +493,16 @@ public final class ShadeTaa {
 		this.reset = true;
 	}
 
-	/**
-	 * Whether {@link #history()} holds a resolved frame: false from a (re)allocation until the next resolve (the textures are
-	 * then undefined memory), and after a frame that never reached its resolve.
-	 */
+	/** Cut before world draws can read the old colour or depth. The next resolve seeds both histories from this frame. */
+	public void invalidateHistory() {
+		this.reset = true;
+		this.still = false;
+		this.stillFrames = 0;
+	}
+
+	/** Whether the latest resolve is usable by the current world, before the next resolve checks for a camera cut. */
 	public boolean historyValid() {
-		return !this.reset;
+		return !this.reset && this.level == Minecraft.getInstance().level;
 	}
 
 	/** The latest resolved history (MTLTexture: RGBA16Float, output size; rgb as the input encodes it, a = age in frames), for later passes. */
@@ -488,7 +510,7 @@ public final class ShadeTaa {
 		return TaaNative.history(this.taa);
 	}
 
-	/** Its linear view depth (MTLTexture: R16Float, output size, blocks). */
+	/** Its RGBA16Float depth history (view depth, near coverage, near view depth, far view depth). */
 	public long historyDepth() {
 		return TaaNative.historyDepth(this.taa);
 	}

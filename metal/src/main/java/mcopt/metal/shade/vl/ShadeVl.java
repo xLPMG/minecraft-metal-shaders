@@ -206,8 +206,9 @@ public final class ShadeVl {
 		// (FT2.3: at least ~540 VL rows at a small window, up to half the resolution: on Gael's 1080p monitor a third of the render
 		// made each VL texel ~3 screen pixels and the shafts looked pixelated; at Retina the preset's own scale still decides. From
 		// the allocated height, so the dynamic resolution never reallocates the VL targets)
+		float minRows = mcopt.metal.shade.Shade.TIER == 0 ? 360f : 540f;
 		float vlScale = VlConfig.scaleLive(VlConfig.ft21() ? VlConfig.SCALE
-			: Math.max(VlConfig.SCALE, Math.min(0.5f, 540f / Math.max(texHeight, 1))));
+			: Math.max(VlConfig.SCALE, Math.min(0.5f, minRows / Math.max(texHeight, 1))));
 		int vw = Math.max(1, Math.round(texWidth * vlScale)), vh = Math.max(1, Math.round(texHeight * vlScale));
 		int lw = Math.clamp(Math.round(width * vlScale), 1, vw), lh = Math.clamp(Math.round(height * vlScale), 1, vh);
 		if (vw != allocW || vh != allocH) {
@@ -335,7 +336,8 @@ public final class ShadeVl {
 		float sunY = f.sunDir.y;
 		boolean sunLight = f.sky.sunLight;
 		boolean morning = f.dayTime > 0.5f; // dayTime: 0 noon, 0.25 sunset, 0.5 midnight, 0.75 sunrise
-		float rain = f.rain;
+		float rain = f.skyRain();
+		float fogRain = f.rainFogAmount();
 		float hum = humidity(level, SCRATCH_POS.set(Math.floor(f.cameraX), Math.floor(f.cameraY), Math.floor(f.cameraZ)), dt);
 		// golden hour: the sun below ~30 degrees (sunY 0.5), full below ~6 (with the default 30-degree sun path tilt the sun
 		// never climbs above sunY 0.87)
@@ -360,14 +362,14 @@ public final class ShadeVl {
 			mist *= 0.6f + 0.8f * hum;
 		} else {
 			mist *= 0.6f + 0.8f * hum;
-			mist *= 1f + 3f * rain;
-			haze *= 1f + 2f * rain;
+			mist *= 1f + 3f * fogRain;
+			haze *= 1f + 2f * fogRain;
 		}
 		// canopy mist (vl.metal: around the camera's height, scaled by the canopy factor): what makes the shafts under
 		// trees and overhangs; densest in the golden hours, humid biomes and rain
 		// (none deep in caves: the canopy factor is 1 there, but the mist would only dim the cave toward black)
 		// (1.1: mcopt.shade.vl.mist live)
-		float canopyMist = (sunLight ? mix(0.008f, 0.03f, golden) : 0.01f) * (0.7f + 0.6f * hum) * (1f + rain) * VlConfig.mist() * eyeLight(f)
+		float canopyMist = (sunLight ? mix(0.008f, 0.03f, golden) : 0.01f) * (0.7f + 0.6f * hum) * (1f + fogRain) * VlConfig.mist() * eyeLight(f)
 			* VlConfig.live("mcopt.shade.vl.mistGain", 1f);
 		// its sky-lit colour in the shade (the canopy hides most of the sky): what it dims the scene behind it toward
 		float[] amb = f.sky.ambientSky;
@@ -379,7 +381,8 @@ public final class ShadeVl {
 		float eye = eyeLight(f);
 		float lightUp = smoothstep(0.0f, 0.08f, sunLight ? sunY : f.moonDir.y);
 		// (1.1: mcopt.shade.vl.strength and .moon live)
-		float strength = VlConfig.strength() * (1f - 0.6f * rain) * (f.underwater ? 1f : eye) * lightUp * (sunLight ? 1f : 2.0f * VlConfig.moon());
+		// (2026-12-10) under water: the sky light at the water's top (waterLight; the eye's own is 0 in deep sea and in a cave's pool alike)
+		float strength = VlConfig.strength() * (1f - 0.6f * rain) * (f.underwater ? waterLight(f) : eye) * lightUp * (sunLight ? 1f : 2.0f * VlConfig.moon());
 		// M2: the art layer's VL keyframe (bible §3.2: strongest at golden hour) and look preset, softened (shafts under a canopy
 		// stay visible at noon)
 		if (hdr) strength *= look.vlFactor() * (f.underwater ? HDR_WATER : HDR_AIR);
@@ -418,7 +421,7 @@ public final class ShadeVl {
 			// (gs-w13/w14 in Gael's forest: 0.014 = beams through the gaps at mid-morning, the veil below FT2.2's in 7 of 9 shots;
 			// 0.02-0.036 brighter beams but a glow over the sunlit edge of the forest)
 			canopyMist = VlConfig.live("mcopt.shade.vl.airForest", 0.017f) * (1f + VlConfig.live("mcopt.shade.vl.airGolden", 1f) * golden)
-				* (0.7f + 0.6f * hum) * (1f + rain) * eye;
+				* (0.7f + 0.6f * hum) * (1f + fogRain) * eye;
 		}
 		float lr = Math.max(lum + (c[0] - lum) * sat, 0f), lg = Math.max(lum + (c[1] - lum) * sat, 0f), lb = Math.max(lum + (c[2] - lum) * sat, 0f);
 
@@ -642,7 +645,9 @@ public final class ShadeVl {
 		if (userWater <= 0f) return false; // (1.1: under water with its shafts at 0 nothing is added: no passes, as above)
 		// (1.2.7, audit P5: not the air mode's term in a cave, where ShadeLook's caveAir zeroes the air's sun and sky: every pass ran
 		// by day to add 0, ~0.5-0.8 ms)
-		return strength > 1e-3f || canopyMist > 1e-6f || f.underwater || air && lightUp > 1e-3f && !mcopt.metal.shade.ShadeLook.caveAirOff;
+		return strength > 1e-3f || canopyMist > 1e-6f || f.underwater || air && lightUp > 1e-3f && (!mcopt.metal.shade.ShadeLook.caveAirOff
+			// (path-traced lighting's light-shaft preview: traced visibility lets the air's sun through indoors, vl.metal vlTracedIndoor)
+			|| mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePixelGi.shaftsIndoor());
 	}
 
 	/**
@@ -659,6 +664,18 @@ public final class ShadeVl {
 	/** How much sky the camera sees, 0 (cave) .. 1 (outdoors), from the sky light at the eye. */
 	private static float eyeLight(ShadeFrame f) {
 		return smoothstep(2.5f / 15f, 9.5f / 15f, f.eyeSkyLight / 15f);
+	}
+
+	/**
+	 * (2026-12-10) The shafts' gate under water, as eyeLight is in the air, from the sky light at the top of the water above the eye
+	 * (ShadeFrame.waterSkyLight; the eye's own if more). The eye's own sky light can't tell deep sea from a cave's pool (0 in both),
+	 * so under water the shafts had no gate at all: in a sealed pool by day only the shadow map stood between them and the sun, and
+	 * in a natural cave it let the sun in (a bright teal haze and shafts at noon, gone with the shafts off; docs/dev/VL.md).
+	 * mcopt.shade.vl.waterSky (live, true; false = no gate under water, as before).
+	 */
+	private static float waterLight(ShadeFrame f) {
+		if (!mcopt.metal.shade.Live.b("mcopt.shade.vl.waterSky", true)) return 1f;
+		return smoothstep(2.5f / 15f, 9.5f / 15f, Math.max(f.eyeSkyLight, f.waterSkyLight) / 15f);
 	}
 
 	private static void put(ByteBuffer b, float x, float y, float z, float w) {

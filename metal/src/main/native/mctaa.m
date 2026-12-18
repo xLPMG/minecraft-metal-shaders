@@ -15,6 +15,11 @@
 // The history stays readable after the frame (mc_taa_history) for later passes (M2's final grade, SSR's colour source).
 // Manual retain/release (the dylib builds with -fno-objc-arc), like the other files.
 #import "mcmetal.h"
+#import <simd/simd.h>
+#include <stdatomic.h>
+bool mc_gipixel_taa_model(id<MTLBuffer> *cells, id<MTLBuffer> *rectangles, simd_float4 *grid);
+NSString *mc_gipixel_taa_helpers(void);
+unsigned mc_gipixel_urgent_qos(void);
 
 typedef struct {
 	id<MTLRenderPipelineState> resolve, resolveNoMovers; // (FT2.8, audit idx 63) resolveNoMovers: TAA_MOVERS_ON false, for frames with no mover
@@ -25,10 +30,15 @@ typedef struct {
 	id<MTLTexture> noReactive;  // 1x1 R8 zero: bound when no reactive mask is given
 	int width, height, cur;     // history size; hist[cur] is the latest
 	bool lossy;                 // history targets use lossy framebuffer compression (Apple8+, guaranteed 2:1)
+	NSString *giSource;         // (experimental path-traced GI) taa.metal, kept for the MCOPT_GI variant; nil once built or not eligible
+	id<MTLRenderPipelineState> giResolve, giResolveNoMovers;
+	dispatch_group_t giBuilding; // the MCOPT_GI variant's build on a worker (giPipelines)
+	atomic_bool giReady;
 	bool hdr;                   // HDR input (M2): the history rescale comes from ShadeGpu.exposure on the GPU
 	uint8_t movers[16 + 32 * 48]; // M3 per-object motion (taa.metal TaaMovers): count + boxes, set by mc_taa_movers; zeroed = none
 } Taa;
 
+bool mc_gipixel_taa_guides(id<MTLTexture> depth, id<MTLTexture> *material, id<MTLTexture> *rasterDepth);
 id<MTLBuffer> mc_shade_gpu_buffer(void);  // mcshade.m: ShadeGpu (M2), nil without the HDR frame
 
 static id<MTLTexture> taaTarget(id<MTLDevice> device, MTLPixelFormat format, int w, int h, bool lossy, NSString *label) {
@@ -43,7 +53,8 @@ static id<MTLTexture> taaTarget(id<MTLDevice> device, MTLPixelFormat format, int
 
 // Compiles taa.metal. flags: bit 0 = the input is linear HDR (function constant TAA_HDR), else display-encoded LDR (M1's
 // RGBA8); bit 1 = lossy-compressed history (only where the GPU supports it, Apple8+); bit 2 = debug view (taau_debug_fs
-// writes the view into the destination, no output pass). NULL with the compiler's message in err.
+// writes the view into the destination, no output pass); bit 3 = experimental path-traced GI may ask for its variant later (the
+// source is kept for it). NULL with the compiler's message in err.
 Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) {
 	int hdr = flags & 1;
 	@autoreleasepool {
@@ -92,6 +103,7 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 		t->outputFs = [lib newFunctionWithName:@"taa_output_fs"];
 		t->debug = [NSMutableDictionary new];
 		if (flags & 4) t->debugFs = [lib newFunctionWithName:@"taau_debug_fs" constantValues:fc error:&e];
+		if (h && !(flags & 4) && (flags & 8)) t->giSource = [[NSString alloc] initWithUTF8String:source];
 		[lib release];
 		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
 		d.storageMode = MTLStorageModeShared;
@@ -101,6 +113,53 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 		[t->noReactive replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero bytesPerRow:1];
 		return t;
 	}
+}
+
+// Compiled once, from the first eligible PTGI frame on: taa.metal with MCOPT_GI, a library of its own, so the ordinary
+// resolve above is built from the source as shipped whether or not path tracing ever runs. A worker builds it; the
+// ordinary resolve runs until it is ready, so that turning path tracing on compiles nothing here on the render thread.
+static bool giPipelines(Taa *t) {
+	NSString *helpers = t->giSource && !t->giBuilding ? mc_gipixel_taa_helpers() : nil;
+	if (helpers) {
+		id<MTLDevice> device = t->vs.device;
+		NSString *source = [[@"#define MCOPT_GI\n" stringByAppendingString:
+			[t->giSource stringByReplacingOccurrencesOfString:@"#include \"ptgi_taa.metal\"" withString:helpers]] retain];
+		[t->giSource release];
+		t->giSource = nil;
+		t->giBuilding = dispatch_group_create();
+		// (at the QoS of the builds a traced frame waits for, mcgipixel.m: the ordinary resolve is drawn until it is ready)
+		dispatch_group_async(t->giBuilding, dispatch_get_global_queue((qos_class_t) mc_gipixel_urgent_qos(), 0), ^{
+			@autoreleasepool {
+				MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
+				o.languageVersion = MTLLanguageVersion3_0;
+				o.mathMode = mc_math();
+				NSError *error = nil;
+				id<MTLLibrary> library = [[device newLibraryWithSource:source options:o error:&error] autorelease];
+				[source release];
+				if (library) {
+					MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+					bool yes = true, no = false;
+					[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:0];
+					[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:2];
+					MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+					pd.vertexFunction = t->vs;
+					pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+					pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+					pd.label = @"mcopt shade: TAAU GI crease resolve";
+					pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
+					if (pd.fragmentFunction) t->giResolve = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+					if (t->giResolve) {
+						[constants setConstantValue:&no type:MTLDataTypeBool atIndex:1];
+						pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
+						if (pd.fragmentFunction) t->giResolveNoMovers = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+					}
+				}
+				if (!t->giResolve) NSLog(@"mcopt shade: TAA GI crease pipeline: %@", error);
+				atomic_store_explicit(&t->giReady, true, memory_order_release);
+			}
+		});
+	}
+	return atomic_load_explicit(&t->giReady, memory_order_acquire) && t->giResolve != nil;
 }
 
 // The output pipeline for a destination format (made on first use; the main target is RGBA8Unorm, M2's HDR one RGBA16Float).
@@ -195,7 +254,29 @@ void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth
 		r.label = @"mcopt shade: TAAU";
 		uint32_t moverCount;
 		memcpy(&moverCount, t->movers, sizeof moverCount);
-		[r setRenderPipelineState:dbg ? dbg : moverCount == 0 && t->resolveNoMovers ? t->resolveNoMovers : t->resolve];
+		id<MTLRenderPipelineState> selected = dbg ?: (moverCount == 0 && t->resolveNoMovers ? t->resolveNoMovers : t->resolve);
+		const float *p = params;
+		id<MTLTexture> material = nil, rasterDepth = nil;
+		// blend.w < -.5 is the CPU-confirmed stationary camera. jitter.z is the world/output pixel ratio.
+		if (!dbg && t->hdr && paramsLength >= 208 && p[51] < -.5f && p[46] < .99f &&
+		    mc_gipixel_taa_guides(depth, &material, &rasterDepth) && giPipelines(t)) {
+			selected = moverCount == 0 && t->giResolveNoMovers ? t->giResolveNoMovers : t->giResolve;
+			[r setFragmentTexture:material atIndex:5];
+			[r setFragmentTexture:rasterDepth atIndex:6];
+			id<MTLBuffer> cells, rectangles;
+			simd_float4 grid = {};
+			if (mc_gipixel_taa_model(&cells, &rectangles, &grid)) {
+				[r setFragmentBuffer:cells offset:0 atIndex:3];
+				[r setFragmentBuffer:rectangles offset:0 atIndex:4];
+			} else {
+				// Regular two-plane creases are still valid while the model registry is unavailable.
+				simd_uint4 empty = {};
+				[r setFragmentBytes:&empty length:sizeof empty atIndex:3];
+				[r setFragmentBytes:&empty length:sizeof empty atIndex:4];
+			}
+			[r setFragmentBytes:&grid length:sizeof grid atIndex:5];
+		}
+		[r setRenderPipelineState:selected];
 		[r setFragmentBytes:params length:paramsLength atIndex:0];
 		[r setFragmentTexture:color atIndex:0];
 		[r setFragmentTexture:depth atIndex:1];
@@ -246,8 +327,14 @@ id<MTLTexture> mc_taa_history(Taa *t) { return t->hist[t->cur]; }
 // Its linear view depth (R16Float, blocks).
 id<MTLTexture> mc_taa_history_depth(Taa *t) { return t->depth[t->cur]; }
 
-void mc_taa_free(Taa *t) {
-	if (!t) return;
+static void taaRelease(Taa *t) {
+	if (t->giBuilding) {
+		dispatch_group_wait(t->giBuilding, DISPATCH_TIME_FOREVER); // (a worker may still be building the GI variant)
+		dispatch_release(t->giBuilding);
+	}
+	[t->giSource release];
+	[t->giResolve release];
+	[t->giResolveNoMovers release];
 	[t->resolve release];
 	[t->resolveNoMovers release];
 	[t->output release];
@@ -261,4 +348,14 @@ void mc_taa_free(Taa *t) {
 	}
 	[t->noReactive release];
 	free(t);
+}
+void mc_taa_free(Taa *t) {
+	if (!t) return;
+	// (path tracing: a worker still building the GI variant is waited for on a background queue, then everything is released
+	// there, so that the render thread does not wait for a compile; nothing here is shared with a later state)
+	if (t->giBuilding && dispatch_group_wait(t->giBuilding, DISPATCH_TIME_NOW) != 0) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ taaRelease(t); });
+		return;
+	}
+	taaRelease(t);
 }

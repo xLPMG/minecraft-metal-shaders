@@ -699,3 +699,91 @@ overhead and the resolve is DRAM-bound, so the remaining levers are fewer pixels
 timer 0.20 -> 0.15 in M3.1, whole frame not measurable then), a 4x4 checkerboard (now that the comb is fixed, march rays
 -44 %, more grain in motion) or the async/previous-frame scheme of "M3.1 performance" step 4 - each a look/latency
 trade-off for Gael to choose, not done here.
+
+## Game ticks (/tick freeze, step, rate)
+
+The game's own clouds move by game ticks, so `/tick freeze` stops them. Ours, their shadows and the waving foliage kept
+moving: each integrated real frame time. They now run at the level's tick rate (`ShadeTicks.rate`: 0 while frozen, 1 at
+20 ticks per second, scaled by `/tick rate`; a `/tick step` moves them for its ticks):
+
+- `ShadeClouds`: the wind step (`move`), which also carries the cloud shadows and the blocky cells.
+- `ShadeFoliage`: the wobble and gust phases of plants, leaves and vines.
+- `ShadeFrameUpdater` / `ShadeWeather`: the weather's seconds (the wind's slow wander and gusts, the rain's slant), and the
+  easing of the wind's direction, which ran on its own nanosecond clock and kept turning the plants for ~6-18 s after a freeze.
+
+The water's and the sky's clocks stay on real time. `mcopt.shade.tickTime=false` (read every frame) restores real time
+everywhere. `ShadeTicks.rate` takes the `TickRateManager`, not the level: passing a `ClientLevel` as a `Level` made the
+verifier load game classes in `ShadeClouds`, which the offline checks reach (`ShadeLook.pack`), and lightingcheck died with
+`NoClassDefFoundError`.
+
+Measured on M1 Max, 2560 x 1440 at render scale 0.8, in the bench's variant shots, which freeze ticks around the shots
+(five shots ~2 s apart, each compared with the first; mean absolute difference per channel, 8-bit):
+
+| | main | this change |
+|---|---|---|
+| sky with clouds (top 45 %) | 5.86, 9.48, 12.02, 13.85 | 0.76, 0.76, 0.82, 0.80 |
+| ground with grass, flowers and their shadows | 3.74, 4.24, 6.63, 7.69 | 0.58, 0.31, 0.45, 0.69 |
+
+With foliage, leaves and push off in the same session the ground gives 0.64, 0.62, 0.20: what is left is TAA's noise. No GPU
+work changes.
+
+## Daily weather profiles and the high layers (merged from the old branch)
+
+Brought from the branch that had the realistic-high-layers cloud work (its look was inspired by the pictures of other shader packs;
+none of their code is in it); everything else on that branch was out of date and stayed behind. Nothing here is measured yet (no ms, no pictures): run `tools/shade/clouds/run.sh` and a bench variant shot first.
+
+- **Daily weather** (`CloudWeather.DAILY`, `CloudConfig.dailyWeather()`, opt-in: default off): twenty profiles, each with cumulus,
+  large-cumulus, altocumulus, cirrus and high-sheet coverage and density. The two cumulus families merge into this mod's one
+  cumulus system (their union sets the coverage, the large share the type). `dailyMode` is 3 shuffled bag (the default), 0 sequence,
+  1 deterministic random, 2 fixed (`dailyPreset`); `dailyOffset` shifts the sequence; `dailyTransition` is the blend time in seconds. Every value of
+  every profile is a live key, `mcopt.shade.clouds.day<N>.<name>`. With the key off the humidity weather runs as before; clear
+  days, coherent weather and rain still apply on top. The ticks change (see "Game ticks") reaches it: `WEATHER.update` takes
+  the tick-scaled step.
+- **Shuffled bag, rarity, gradual changes and daily variety** (`CloudWeather.dealt`, `weights`, `profile`; keys `dailyMode` 3,
+  `dailyRarity`, `dailyGradual`, `dailyVariety`, `dailyLink`, `day<N>.weight`): in mode 3 each round of twenty days draws twenty
+  cards from the profiles by their weights (`WEIGHT`: 2.0 for the common fair skies, 1.2, 0.8, 0.5 for the clear sky and the heavy
+  overcast and towering ones, 0.3 for the full storm; systematic resampling, so a profile of weight w gets 20 w / sum cards: a
+  common one about twice a round, the storm about once in 70 days; all weights equal = exactly one each). The cards are shuffled
+  (hash of the round and `mcopt.shade.clouds.seed`) and then put in a better order by repeated best swaps, minimising a cost:
+  the same profile twice running is ruled out, and with `dailyGradual` a step in `LOAD` (how much sky a profile closes, 0..1,
+  derived from the table) above `MAX_STEP` (0.45) costs more the bigger it is. The last card never moves and the first is judged
+  against the previous round's last card as drawn, so a day needs two rounds only and the answer does not depend on which day
+  is asked first; the last two rounds are cached. Measured over 100 000 days: no profile twice running, appearances match the
+  weights, 1.6 % of days still step above 0.45 (8.5 % without the fixing; what is left is forced by the cards: the heavy
+  profiles have few close neighbours). Mode 1 (random) picks by the same weights. `dailyRarity` blends the weights toward all-equal
+  (0 = the plain bag); `dailyOffset` shifts the days. On top, each day scales each of its profile's ten values by up to
+  +-`dailyVariety` (0.15) from three signed rolls of the day number: the whole day's, the layer's (a layer's coverage and
+  density share it) and the value's own, with `dailyLink` (0.7) the share of the first two (correlation of a layer's coverage
+  and density 0.74 at 0.7, 1.0 at 1, 0 at 0; the deviation is at most `dailyVariety`, typically about half). A zero stays zero,
+  the same day always gives the same values, and the blend into the next day stays continuous (0.0016 per step at most over
+  200 days). Not looked at in the game yet: the 0.15 and the weights are untried guesses.
+- **High layers** (`CloudConfig.MODE_REALISTIC` = 128, `mcopt.shade.clouds.realistic`, default on; the curled cirrus
+  `cirrusIntortus` and the high sheet `highSheet` are each opt-in, default off): the curled cirrus (cirrus intortus,
+  `cloudCirrusCurled` / `cloudCirrusIntortus`) a little above the fibratus, and a high sheet of broken blankets (`cloudStrat`)
+  between the cumulus and the altocumulus. Not drawn in the blocky or vanilla styles. The cumulus keeps main's look. Rain and
+  thunder close the sheet in (`rainCoverage`, `thunderCoverage`). The mode bit is read on the Java side only.
+- **The sheet's shade on the cumulus** (`cloudSheetShade`, `CloudConfig.sheetShadow()`, key `mcopt.shade.clouds.sheetShadow`,
+  default 0.5 = 50 %; only with the high sheet on): the cumulus' light is dimmed a little where a patch of the sheet stands
+  between them and the sun, so the lighting agrees with the sheet's shadow on the ground. One value per ray, at the cumulus'
+  hit distance: the sunward line is followed up to the sheet's altitude (the projection the ground shadow map uses), the sheet's
+  shape is read from the weather map at mip 3 (`SHEET_SHADE_BLUR`) at that point and at four points 160 blocks around it
+  (`SHEET_SHADE_RADIUS`), and the five are averaged, so no patch edge shows. Optics as the ground's (`exp(-0.16 tau)`), and the
+  sun's dimming reaches the colour only by `sheetShadow` (the sky's light goes on lighting the cumulus). It scales `cu.S` before
+  the aerial blend, so fog still mixes over it; the dome (reflections) takes it too. Costs ten weather-map fetches per cumulus
+  pixel when a sheet is up, none otherwise. Not measured and not looked at yet: the strength and the blur are untried guesses,
+  and the Metal source has only been read, not compiled (no Metal compiler where it was written).
+- **Naming** (clean-up of the old "Eclipse" names): `MODE_ECLIPSE` is now `MODE_REALISTIC`, `CloudConfig.eclipse()` is
+  `realistic()` and `cloudCirrusEclipse` is `cloudCirrusCurled`. Removed as never called: `cloudEclipseProfile`,
+  `cloudEclipseErode`, `cloudSampleLightEclipse`, the `CLOUD_MODE_ECLIPSE` define, and the four keys that only they read
+  (`eclipseErosion`, `eclipseBeer`, `eclipseGain`, `eclipseAmbient`). Their 16-byte slot at offset 560 stayed so no offset moved:
+  it is now `sheetShade`.
+- **Cloud shadows**: `shadowStrength` now runs 0 to 3 (default 1.6, was 0 to 1 and 0.8). `shade_clouds.metal` reads the map
+  through a small blur (`shadeCloudShadowMap`) and clamps the weight at full occlusion; the shadow pass in `clouds.metal`
+  also takes the sheet's, the curled cirrus' and the altocumulus' shadows, soft and low in contrast.
+- **Layout**: `CloudParams.SIZE` is 640 bytes again (32 float4; the sheet-shade, curled-cirrus, sheet and HG blocks at 560 to 624).
+  `tools/shade/clouds/cloudpreview.m` has `PB = 640`.
+- **Menu**: the Clouds page's cirrus entries say "fibratus"; new pages "Daily weather" (the keys above and the twenty
+  profiles) and "High clouds" (curl, filaments, size, softness, sheet height, thickness, holes, rain and thunder). New texts
+  are in both translation tables.
+- **Merged with main's `clouds.metal`**: main's temporal-reprojection reads (`now = cur.read(mp)` only where `mine`, `jump`
+  or `drift` need it) are kept; the old branch read it unconditionally.

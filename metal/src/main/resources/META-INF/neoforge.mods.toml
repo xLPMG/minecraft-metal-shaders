@@ -4,6 +4,7 @@ license="Apache-2.0"
 modId="mcopt_metal"
 version="${version}"
 displayName="Metal Shaders"
+logoFile="assets/mcopt-metal/icon.png"
 authors="Noah Dunnagan, Gael Quintanilla"
 description='''
 Native Apple Metal rendering backend with native shaders for Minecraft on Apple Silicon.
@@ -45,6 +46,8 @@ config="mcopt-metal-shade-vl.mixins.json"
 config="mcopt-metal-shade-light.mixins.json"
 [[mixins]]
 config="mcopt-metal-shade-dims.mixins.json"
+[[mixins]]
+config="mcopt-metal-shade-ptgi.mixins.json"
 
 [[dependencies.mcopt_metal]]
 modId="neoforge"

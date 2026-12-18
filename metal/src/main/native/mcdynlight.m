@@ -195,9 +195,14 @@ void mc_dl_slot(DlState *s, int slot) {
 // Binds this frame's lights and the visibility volumes into enc's open render encoder (vertex and fragment stages).
 static void mc_cl_bind_render(id<MTLRenderCommandEncoder> r);
 
+// The GI pass reads the same fenced, immutable per-frame source list and spatial grid.
+id<MTLBuffer> mc_dl_frame_buffer(void) {
+	return dl ? dl->ring[dl->slot] : nil;
+}
+
 void mc_dl_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
-	if (r) mc_cl_bind_render(r); // (1.2.8) the coloured light volume: fragment buffers 20 and 21
+	if (r) mc_cl_bind_render(r); // (1.2.8) the coloured light volume and source attribution
 	DlState *s = dl ? dl : fb;
 	if (!r || !s) return;
 	id<MTLBuffer> b = s->ring[s->slot];
@@ -272,10 +277,11 @@ void mc_dl_irr(Enc *enc, DlState *s, int x0, int y0, int z0, int w, int h, int d
 // buffers with each frame's slot lists, and the header the CPU fills every frame (bound by value: vertex bytes 15, compute bytes
 // 0). With the module off or failed, 1-texel stand-ins and an "off" header are bound instead (the shaders still declare the slots).
 #define CL_RING_MAX 8
-#define CL_HEADER 80
+#define CL_HEADER 96
 typedef struct {
-	id<MTLComputePipelineState> floodPso, clearPso;
-	id<MTLTexture> fine, coarse;
+	id<MTLComputePipelineState> floodPso, clearPso, orePso;
+	id<MTLTexture> fine, coarse, ore, oreDummy;
+	id<MTLDevice> device; // borrowed from the rendering context
 	id<MTLBuffer> ids;
 	id<MTLBuffer> lists[CL_RING_MAX];
 	int ring, listCap;
@@ -289,6 +295,9 @@ static void mc_cl_bind_render(id<MTLRenderCommandEncoder> r) {
 	[r setVertexTexture:s->fine atIndex:33];
 	[r setVertexTexture:s->coarse atIndex:34];
 	[r setVertexBytes:s->header length:CL_HEADER atIndex:15];
+	[r setFragmentTexture:s->fine atIndex:33];
+	[r setFragmentTexture:(s->ore ? s->ore : s->oreDummy) atIndex:39];
+	[r setFragmentBytes:s->header length:CL_HEADER atIndex:15];
 }
 
 static id<MTLTexture> mc_cl_texture(Ctx *ctx, int w, int h, int d, bool write) {
@@ -323,36 +332,45 @@ ClState *mc_cl_new(Ctx *ctx, const char *source, int fw, int fh, int fd, int cw,
 		}
 		id<MTLFunction> ff = [[lib newFunctionWithName:@"shade_cl_flood"] autorelease];
 		id<MTLFunction> fc = [[lib newFunctionWithName:@"shade_cl_clear"] autorelease];
+		id<MTLFunction> fo = [[lib newFunctionWithName:@"shade_cl_ore"] autorelease];
 		id<MTLComputePipelineState> fp = ff ? [ctx->device newComputePipelineStateWithFunction:ff error:&e] : nil;
 		id<MTLComputePipelineState> cp = fp && fc ? [ctx->device newComputePipelineStateWithFunction:fc error:&e] : nil;
-		if (!fp || !cp || fp.maxTotalThreadsPerThreadgroup < 512 || cp.maxTotalThreadsPerThreadgroup < 512) {
+		id<MTLComputePipelineState> op = cp && fo ? [ctx->device newComputePipelineStateWithFunction:fo error:&e] : nil;
+		if (!fp || !cp || !op || fp.maxTotalThreadsPerThreadgroup < 512 || cp.maxTotalThreadsPerThreadgroup < 512) {
 			snprintf(err, errCap, "colour volume kernels: %s", e ? e.localizedDescription.UTF8String : "missing or under 512 threads");
 			[fp release];
 			[cp release];
+			[op release];
 			return NULL;
 		}
 		ClState *s = calloc(1, sizeof(ClState));
 		s->floodPso = fp;
 		s->clearPso = cp;
+		s->orePso = op;
+		s->device = ctx->device;
 		s->fine = mc_cl_texture(ctx, fw, fh, fd, true);
 		s->coarse = mc_cl_texture(ctx, cw, ch, cd, true);
+		s->oreDummy = mc_cl_texture(ctx, 1, 1, 1, false);
 		s->ids = [ctx->device newBufferWithLength:(NSUInteger) cells options:MTLResourceStorageModeShared];
 		s->ring = ring < 2 ? 2 : ring > CL_RING_MAX ? CL_RING_MAX : ring;
 		s->listCap = listCap;
 		for (int i = 0; i < s->ring; i++) s->lists[i] = [ctx->device newBufferWithLength:(NSUInteger) listCap * 4 options:MTLResourceStorageModeShared];
-		if (!s->fine || !s->coarse || !s->ids || !s->lists[s->ring - 1]) {
+		if (!s->fine || !s->coarse || !s->oreDummy || !s->ids || !s->lists[s->ring - 1]) {
 			snprintf(err, errCap, "colour volume textures / buffers (%ld cells) could not be allocated", cells);
 			[s->fine release];
 			[s->coarse release];
+			[s->oreDummy release];
 			[s->ids release];
 			for (int i = 0; i < s->ring; i++) [s->lists[i] release];
 			[fp release];
 			[cp release];
+			[op release];
 			free(s);
 			return NULL;
 		}
 		s->fine.label = @"mcopt shade: colour volume (fine)";
 		s->coarse.label = @"mcopt shade: colour volume (coarse)";
+		s->oreDummy.label = @"mcopt shade: ore light dummy";
 		s->ids.label = @"mcopt shade: colour volume blocks";
 		memset(s->ids.contents, 0, (size_t) cells);
 		cl = s;
@@ -366,7 +384,11 @@ int mc_cl_fallback(Ctx *ctx) {
 	ClState *s = calloc(1, sizeof(ClState));
 	s->fine = mc_cl_texture(ctx, 1, 1, 1, false);
 	s->coarse = mc_cl_texture(ctx, 1, 1, 1, false);
-	if (!s->fine || !s->coarse) {
+	s->oreDummy = mc_cl_texture(ctx, 1, 1, 1, false);
+	if (!s->fine || !s->coarse || !s->oreDummy) {
+		[s->fine release];
+		[s->coarse release];
+		[s->oreDummy release];
 		free(s);
 		return 0;
 	}
@@ -387,12 +409,41 @@ void mc_cl_header(ClState *s, const void *bytes) {
 	memcpy(s->header, bytes, CL_HEADER);
 }
 
+static id<MTLTexture> mc_cl_ore_texture(id<MTLDevice> device, const int32_t *size) {
+	MTLTextureDescriptor *td = [[MTLTextureDescriptor new] autorelease];
+	td.textureType = MTLTextureType3D;
+	td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	td.width = (NSUInteger) size[0];
+	td.height = (NSUInteger) size[1];
+	td.depth = (NSUInteger) size[2];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+	tex.label = @"mcopt shade: ore light volume";
+	return tex;
+}
+
 // The frame's work, on enc's frame command buffer before the world passes: list slot `slot` holds `clears` slots to empty, then
 // `fine` fine slots and `coarse` coarse ones to spread (fine first); the fine ones get `fineSteps` steps, the coarse ones one.
-void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coarse, int fineSteps) {
-	if (!s || (clears <= 0 && fine + coarse <= 0)) return;
+// oreRegions > 0: after those entries the list holds the ore volume's update (OreVolume.update, ints: the box's origin, the
+// volume's size, the flood's steps, 0, then per region its origin and size), flooded in place into the ore volume. The volume
+// is allocated with the first update that floods its whole box (its texels start undefined), at the size the update names (8 MB
+// at 144 x 96 x 144, only while Glowing ores is on); oreRegions < 0 releases it (Glowing ores turned off).
+void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coarse, int fineSteps, int oreRegions) {
+	if (!s) return;
+	if (oreRegions < 0) {
+		[s->ore release];
+		s->ore = nil;
+		oreRegions = 0;
+	}
+	if (clears <= 0 && fine + coarse <= 0 && oreRegions <= 0) return;
 	@autoreleasepool {
 		id<MTLBuffer> list = s->lists[slot % s->ring];
+		NSUInteger oreAt = (NSUInteger) (clears + fine + coarse) * 4;
+		const int32_t *ore = (const int32_t *) ((const uint8_t *) list.contents + oreAt);
+		if (oreRegions > 0 && !s->ore && memcmp(ore + 3, ore + 8 + 3, 3 * sizeof(int32_t)) == 0) s->ore = mc_cl_ore_texture(s->device, ore + 3);
+		if (!s->ore) oreRegions = 0;
+		if (clears <= 0 && fine + coarse <= 0 && oreRegions <= 0) return;
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder]; // (serial: each dispatch sees the last one's writes)
 		c.label = @"mcopt shade: colour volume";
@@ -412,6 +463,23 @@ void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coars
 			[c dispatchThreadgroups:MTLSizeMake((NSUInteger) (fine + coarse) * 8, 1, 1) threadsPerThreadgroup:tg];
 			for (int i = 1; i < fineSteps && fine > 0; i++)
 				[c dispatchThreadgroups:MTLSizeMake((NSUInteger) fine * 8, 1, 1) threadsPerThreadgroup:tg];
+		}
+		if (oreRegions > 0) {
+			// per region: the seed, then the update's count of checkerboard steps (dispatches in a serial encoder see the last one's writes)
+			uint32_t steps = (uint32_t) ore[6];
+			[c setComputePipelineState:s->orePso];
+			[c setBuffer:list offset:oreAt atIndex:3];
+			[c setTexture:s->ore atIndex:0];
+			for (uint32_t i = 0; i < (uint32_t) oreRegions; i++) {
+				const int32_t *r = ore + 8 + 6 * i;
+				NSUInteger w = (NSUInteger) r[3], h = (NSUInteger) r[4], d = (NSUInteger) r[5];
+				for (uint32_t step = 0; step <= steps; step++) {
+					uint32_t args[2] = {step, i};
+					[c setBytes:args length:sizeof(args) atIndex:1];
+					// (a step writes one colour of the checkerboard: half the cells of a row)
+					[c dispatchThreads:MTLSizeMake(step == 0 ? w : (w + 1) / 2, h, d) threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
+				}
+			}
 		}
 		[c endEncoding];
 	}

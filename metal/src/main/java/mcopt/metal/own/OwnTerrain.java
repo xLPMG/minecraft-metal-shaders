@@ -13,16 +13,19 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import mcopt.metal.MetalBridge;
+import mcopt.metal.shade.water.ShadeWater;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.util.Util;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
@@ -388,6 +391,8 @@ public final class OwnTerrain {
 		 * ahead of every section's order (drawTranslucent).
 		 */
 		int tSeams, seamRec = -1, seamRecCount;
+		/** Non-null only if this entire layer was proved dry against this particular atlas upload. */
+		@Nullable WaterAtlas tDryAtlas;
 		/** TCULL: per translucent quad (compile order) its facing bucket (OwnTerrain.facing: 0-5, 6 any) and plane coordinate. */
 		byte @Nullable [] tFace;
 		float @Nullable [] tPlane;
@@ -875,12 +880,84 @@ public final class OwnTerrain {
 		}
 	}
 
+	// Meshing workers only read immutable rectangles. Each upload gets a new identity, even when the atlas size is unchanged.
+	private static volatile @Nullable WaterAtlas waterAtlas;
+
+	private record SpriteRect(float u0, float v0, float u1, float v1) {
+		SpriteRect(TextureAtlasSprite s) {
+			this(s.getU0(), s.getV0(), s.getU1(), s.getV1());
+		}
+
+		boolean apart(SpriteRect other) {
+			// shadeWaterSpriteTol reaches 2e-5. Also cover compact UV rounding (1/65536) and float interpolation.
+			final float pad = 4e-5f;
+			return u1 + pad < other.u0 || v1 + pad < other.v0 || u0 - pad > other.u1 || v0 - pad > other.v1;
+		}
+
+		boolean contains(long vertex) {
+			float u = MemoryUtil.memGetFloat(vertex + 16), v = MemoryUtil.memGetFloat(vertex + 20);
+			return u >= u0 && u <= u1 && v >= v0 && v <= v1;
+		}
+	}
+
+	private record WaterAtlas(SpriteRect still, SpriteRect flow, SpriteRect[] dry) {
+		boolean matchesFrame() {
+			return ShadeWater.matchesSprite(false, still.u0, still.v0, still.u1, still.v1)
+				&& ShadeWater.matchesSprite(true, flow.u0, flow.v0, flow.u1, flow.v1);
+		}
+
+		boolean allDry(long src, int n) {
+			// A whole quad must fit one known sprite. Checking just its centre can miss an edge crossing water.
+			SpriteRect last = null;
+			for (int q = 0; q < n; q++, src += QUAD_BYTES) {
+				if (last == null || !last.contains(src)) {
+					if (still.contains(src) || flow.contains(src)) return false;
+					last = null;
+					for (SpriteRect r : dry) if (r.contains(src)) { last = r; break; }
+					if (last == null) return false;
+				}
+				for (int v = 1; v < 4; v++) if (!last.contains(src + (long) v * VERTEX_BYTES)) return false;
+			}
+			return true;
+		}
+	}
+
+	/** Block atlas upload on the render thread. Unknown sprites (including other fluids) always keep the scene copy. */
+	public static void translucentAtlas(List<TextureAtlasSprite> sprites) {
+		waterAtlas = null;
+		SpriteRect still = null, flow = null;
+		List<SpriteRect> dry = new ArrayList<>();
+		for (TextureAtlasSprite sprite : sprites) {
+			var name = sprite.contents().name();
+			if (!name.getNamespace().equals("minecraft")) continue;
+			String path = name.getPath();
+			switch (path) {
+				case "block/water_still" -> still = new SpriteRect(sprite);
+				case "block/water_flow" -> flow = new SpriteRect(sprite);
+				case "block/ice", "block/frosted_ice_0", "block/frosted_ice_1", "block/frosted_ice_2", "block/frosted_ice_3",
+					"block/slime_block", "block/honey_block_top", "block/honey_block_side", "block/honey_block_bottom",
+					"block/glass", "block/tinted_glass", "block/glass_pane_top", "block/nether_portal" -> dry.add(new SpriteRect(sprite));
+				default -> {
+					if (path.startsWith("block/") && (path.endsWith("_stained_glass") || path.endsWith("_stained_glass_pane_top")))
+						dry.add(new SpriteRect(sprite));
+				}
+			}
+		}
+		if (still == null || flow == null) return;
+		for (int i = dry.size() - 1; i >= 0; i--) {
+			SpriteRect r = dry.get(i);
+			if (!r.apart(still) || !r.apart(flow)) dry.remove(i);
+		}
+		waterAtlas = new WaterAtlas(still, flow, dry.toArray(SpriteRect[]::new));
+	}
+
 	/**
 	 * A meshing worker's translucent layer: vertices in compile order, and the compile's sorted quad order. seams: how many of the
 	 * quads, the last, are a lake's seams (OwnWaterMerge; 0 from vanilla's compile).
 	 */
 	public void storeTranslucent(Object mesh, ByteBuffer vertices, ByteBuffer indices, int seams) {
 		int n = vertices.remaining() / QUAD_BYTES;
+		WaterAtlas atlas = ShadeWater.ON && !ShadeWater.GLOSSY && seams == 0 && vertices.remaining() == n * QUAD_BYTES ? waterAtlas : null;
 		if (seams < 0 || seams > n) seams = 0;
 		int ordered = n - seams;
 		if (TSTAT) {
@@ -908,6 +985,7 @@ public final class OwnTerrain {
 		OwnMesh m = this.meshes.computeIfAbsent(mesh, k -> new OwnMesh());
 		m.layers[2] = new Layer(start, n, new int[0], -1);
 		m.tSeams = seams;
+		m.tDryAtlas = atlas != null && atlas.allDry(src, n) ? atlas : null;
 		if (TFRUSTUM || TFR_PROBE) {
 			float[] box = {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
 			for (int v = 0, nv = n * 4; v < nv; v++) {
@@ -2366,17 +2444,35 @@ public final class OwnTerrain {
 			this.shCap[slot] = this.listCap;
 		}
 		net.minecraft.world.phys.Vec3 pos = Minecraft.getInstance().gameRenderer.mainCamera().position();
-		final float shift = 4096.0F;
+		// (issue #105) True orthographic face mask in CullFrame.shadeFaceMask (offset SHADE_PLANES + 36) instead of shifting the
+		// cull camera by 4096 blocks (which broke +/-Y/+/-Z facing tests at low sun angles and culled hill/mountain back faces
+		// and cave ceilings). At low sun (ly < 0.30, sunrise/sunset) cast all 6 buckets so mountain slopes facing the player seal
+		// the shadow map; at high sun cast front-facing buckets plus -Y cave ceilings (bit 3) and unassigned quads (bit 6).
+		boolean lowAll = !"false".equalsIgnoreCase(System.getProperty("mcopt.shade.shadowLowAll", "true"));
+		int faceMask;
+		if (mcopt.metal.shade.shadow.ShadowConfig.ALL_FACES || (lowAll && ly < 0.30f)) {
+			faceMask = 0x7F;
+		} else {
+			faceMask = 1 << 6; // unassigned + sun-facing buckets (at high sun cave roofs have +Y faces above them)
+			if (lx > 1e-4f) faceMask |= 1 << 0;
+			if (lx < -1e-4f) faceMask |= 1 << 1;
+			if (ly > 1e-4f) faceMask |= 1 << 2;
+			if (ly < -1e-4f) faceMask |= 1 << 3;
+			if (lz > 1e-4f) faceMask |= 1 << 4;
+			if (lz < -1e-4f) faceMask |= 1 << 5;
+		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long f = stack.ncalloc(16, 1, CULL_FRAME_BYTES);
-			if (SHADOW_CLASSES && CULL_FRAME_BYTES > SHADE_PLANES) MemoryUtil.memPutInt(f + SHADE_PLANES + 32, 1);
+			if (CULL_FRAME_BYTES > SHADE_PLANES) {
+				if (SHADOW_CLASSES) MemoryUtil.memPutInt(f + SHADE_PLANES + 32, 1);
+				MemoryUtil.memPutInt(f + SHADE_PLANES + 36, faceMask);
+			}
 			if (depth != null && CULL_FRAME_BYTES > SHADE_PLANES) {
-				for (int i = 0; i < 2; i++) { // (moved with the cull's camera, as the frustum planes below)
-					float nx = depth[i * 4], ny = depth[i * 4 + 1], nz = depth[i * 4 + 2];
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L, nx);
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 4, ny);
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 8, nz);
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 12, depth[i * 4 + 3] + shift * (nx * lx + ny * ly + nz * lz));
+				for (int i = 0; i < 2; i++) {
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L, depth[i * 4]);
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 4, depth[i * 4 + 1]);
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 8, depth[i * 4 + 2]);
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 12, depth[i * 4 + 3]);
 				}
 			}
 			Vector4f pl = new Vector4f();
@@ -2386,15 +2482,15 @@ public final class OwnTerrain {
 				MemoryUtil.memPutFloat(f + i * 16L, pl.x);
 				MemoryUtil.memPutFloat(f + i * 16L + 4, pl.y);
 				MemoryUtil.memPutFloat(f + i * 16L + 8, pl.z);
-				MemoryUtil.memPutFloat(f + i * 16L + 12, pl.w + shift * (pl.x * lx + pl.y * ly + pl.z * lz));
+				MemoryUtil.memPutFloat(f + i * 16L + 12, pl.w);
 			}
 			int bx = (int) Math.floor(pos.x), by = (int) Math.floor(pos.y), bz = (int) Math.floor(pos.z);
 			MemoryUtil.memPutInt(f + 64, bx);
 			MemoryUtil.memPutInt(f + 68, by);
 			MemoryUtil.memPutInt(f + 72, bz);
-			MemoryUtil.memPutFloat(f + 80, (float) (bx - pos.x) - lx * shift);
-			MemoryUtil.memPutFloat(f + 84, (float) (by - pos.y) - ly * shift);
-			MemoryUtil.memPutFloat(f + 88, (float) (bz - pos.z) - lz * shift);
+			MemoryUtil.memPutFloat(f + 80, (float) (bx - pos.x));
+			MemoryUtil.memPutFloat(f + 84, (float) (by - pos.y));
+			MemoryUtil.memPutFloat(f + 88, (float) (bz - pos.z));
 			MemoryUtil.memPutInt(f + 96, bx >> 4);
 			MemoryUtil.memPutInt(f + 100, by >> 4);
 			MemoryUtil.memPutInt(f + 104, bz >> 4);
@@ -2923,11 +3019,14 @@ public final class OwnTerrain {
 		// lake to the horizon): a blended quad over fragments not shaded yet has the GPU shade those first, in a batch far from full.
 		// (the far water stage on: a section's seams ahead of its own order instead, the far run and the near each with theirs)
 		boolean seamsFirst = OwnWaterMerge.ON && wFar <= 0f;
+		WaterAtlas currentAtlas = ShadeWater.ON && !ShadeWater.GLOSSY ? waterAtlas : null;
+		boolean needsCopy = currentAtlas == null || !currentAtlas.matchesFrame() || mcopt.metal.shade.terrain.ShadeTerrain.giVariant();
 		if (seamsFirst) {
 			for (int i = order != null ? orderCount - 1 : visible.size() - 1; i >= 0; i--) {
 				int slot = order != null ? order[orderCount - 1 - i] : visible.get(i).index;
 				OwnMesh m = slot < this.slotCap ? this.slotMesh[slot] : null;
 				if (m == null || m.tRecCount == 0 || m.seamRec < 0 || this.tFrNow && m.tOut) continue;
+				needsCopy = true;
 				at = this.tListSeams(out, at, m, slot);
 			}
 			tSplit = at;  // (thalf: the seams with the rich part, which draws any section right)
@@ -2945,6 +3044,7 @@ public final class OwnTerrain {
 					continue;
 				}
 			}
+			if (!needsCopy && m.tDryAtlas != currentAtlas) needsCopy = true;
 			if (TSTAT) {
 				this.tsMeshes++;
 				this.tsUnits += TCULL && m.tUse ? m.fRecCount : m.tRecCount;
@@ -3000,16 +3100,9 @@ public final class OwnTerrain {
 		MemoryUtil.memPutInt(args + 12, 0);
 		MemoryUtil.memPutInt(args + 16, 0);
 		if (at == 0) return true;
-		// mcopt-shade: the water copy (a pass split, colour and depth blits), only for a frame that draws translucent terrain (1.2.7,
-		// audit E2: it ran before this test, ~0.4-0.7 ms in caves, forests and mountains with no water in view); before the useBuffer
-		// calls below, as reopening the pass drops earlier ones
-		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.beforeTranslucent(this.encoder);
-		Matrix4f proj = new Matrix4f();
-		long pa = MetalBridge.bufferAddress(projection.buffer());
-		if (pa != 0) proj.setFromAddress(pa + projection.offset());
-		else proj.set(camera.projectionMatrix);
+		// Split before useBuffer (reopening drops earlier bindings). A dry list can skip both blits and the SSR pyramid.
+		if (ShadeWater.ON && needsCopy) mcopt.metal.shade.terrain.ShadeTerrain.beforeTranslucent(this.encoder);
 		Matrix4fc view = camera.viewRotationMatrix;
-		Matrix4f clip = new Matrix4f(proj).mul(view);
 		GpuBufferSlice terrain = RenderSystem.getDynamicUniforms().writeTerrainTransform(new Matrix4f(view), atlas.getWidth(0), atlas.getHeight(0));
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long u = stack.nmalloc(8, 8 * 8);
@@ -3027,33 +3120,50 @@ public final class OwnTerrain {
 			MemoryUtil.memPutInt(d + 4, (int) (Util.getMillis() - this.baseMs));
 			MemoryUtil.memPutInt(d + 8, (int) fadeMs);
 			if (CPU_CLIP) {
+				long pa = MetalBridge.bufferAddress(projection.buffer());
+				Matrix4f clip = new Matrix4f();
+				if (pa != 0) clip.setFromAddress(pa + projection.offset());
+				else clip.set(camera.projectionMatrix);
 				MemoryUtil.memPutInt(d + 12, 1);
-				clip.getToAddress(d + 16);
+				clip.mul(view).getToAddress(d + 16);
 			}
 			// (tprobe 8: the translucent draw with the frag variants' half colour and lean varyings: K_HALF 1 << 18, K_LEAN 1 << 19; thalf:
 			// half on both parts, lean on the second)
 			int half = TPROBE == 8 ? 1 << 18 | 1 << 19 : this.tHalfNow ? 1 << 18 : 0;
-			if (wFar > 0f) {
-				// (1.2.9 far water: the far run first, in its own stage; drawn with no instances when there is none, so its pipeline is
-				// made before the first frame that has one, as thalf's lean part)
-				OwnNative.draw(this.own, this.enc, 3 | half | mcopt.metal.shade.terrain.ShadeTerrain.K_WFAR | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k],
-					this.recBuffer, this.tLists[k], this.tArgs, k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light),
-					MetalBridge.samplerHandle(lightSampler), 0);
-				MemoryUtil.memPutInt(d, farN);  // (DrawFrame.listBase: the near part's first entry)
-				this.tsLeanUnits += farN;
-			}
-			if (richN > 0 || !leanPart)
-				OwnNative.draw(this.own, this.enc, 3 | half | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs, k * 64L, u,
-					MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler),
-					TFLAT ? this.tIndices(at) : 0);
-			if (leanPart || this.tHalfNow && !this.tLeanWarm) {
-				// (the lean pipeline is made on its first draw: the first half frame draws it, with no instances if there is no lean part,
-				// so its compile can't land mid-flight)
-				this.tLeanWarm = true;
-				MemoryUtil.memPutInt(d, richN);  // (DrawFrame.listBase: the lean part's first entry)
-				OwnNative.draw(this.own, this.enc, 3 | half | 1 << 19 | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs,
-					k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler), 0);
-				this.tsLeanUnits += at - richN;
+			// (issue #109, mcopt.shade.water.prepass, read every frame) the water's depth first: the same draws with K_WPRE, which write
+			// no colour and keep only the fragments the shaded stage draws as water (terrain_own.metal shade_own_wpre_fs). That water is
+			// drawn with alpha 1, so of the water layers on a pixel only the nearest shows: with its depth in place the colour draws shade
+			// that one and the rest fail the depth test (drawn far to near, every layer was shaded and then overwritten: 21.4 -> 7.0 ms
+			// a frame among a lush cave's waterfalls, M1 Max, 1353x720; docs/dev/WATER.md). Not with the far water's run, whose stage
+			// blends, nor with the reflection's history (mcopt.shade.water.reflHist): its write makes the GPU run the colour stage
+			// whatever the depth test says, so nothing would be spared.
+			boolean wPre = ShadeWater.ON && needsCopy && !ShadeWater.RHIST
+				&& wFar <= 0f && !TFLAT && TPROBE == 0 && mcopt.metal.shade.Live.b("mcopt.shade.water.prepass", true);
+			for (int pass = wPre ? 0 : 1; pass < 2; pass++) {
+				int pre = pass == 0 ? OwnFrag.K_WPRE : 0;
+				if (pass == 1) MemoryUtil.memPutInt(d, 0);  // (DrawFrame.listBase: back to the list's start after the pre-pass)
+				if (wFar > 0f) {
+					// (1.2.9 far water: the far run first, in its own stage; drawn with no instances when there is none, so its pipeline is
+					// made before the first frame that has one, as thalf's lean part)
+					OwnNative.draw(this.own, this.enc, 3 | half | mcopt.metal.shade.terrain.ShadeTerrain.K_WFAR | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k],
+						this.recBuffer, this.tLists[k], this.tArgs, k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light),
+						MetalBridge.samplerHandle(lightSampler), 0);
+					MemoryUtil.memPutInt(d, farN);  // (DrawFrame.listBase: the near part's first entry)
+					this.tsLeanUnits += farN;
+				}
+				if (richN > 0 || !leanPart)
+					OwnNative.draw(this.own, this.enc, 3 | half | pre | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs, k * 64L, u,
+						MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler),
+						TFLAT ? this.tIndices(at) : 0);
+				if (leanPart || this.tHalfNow && !this.tLeanWarm) {
+					// (the lean pipeline is made on its first draw: the first half frame draws it, with no instances if there is no lean part,
+					// so its compile can't land mid-flight)
+					if (pass == 1) this.tLeanWarm = true;
+					MemoryUtil.memPutInt(d, richN);  // (DrawFrame.listBase: the lean part's first entry)
+					OwnNative.draw(this.own, this.enc, 3 | half | pre | 1 << 19 | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs,
+						k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler), 0);
+					if (pass == 1) this.tsLeanUnits += at - richN;
+				}
 			}
 			this.tsAllUnits += at;
 		}

@@ -59,6 +59,7 @@ public final class ShadeClouds {
 	private static double lastX, lastY, lastZ;
 	private static int lastDimension = -1;
 	private static int lastMode = -1;
+	private static boolean lastRealistic = true;
 	/** M3.3 (robustness, mcopt.shade.clouds.timeSnap): the day time of the last frame, to drop the history on a time jump. */
 	private static long lastTicks = Long.MIN_VALUE;
 	/** ShadePost before-tonemap order (AO 50, clouds 80, VL 100). */
@@ -276,8 +277,10 @@ public final class ShadeClouds {
 			int dev = CloudConfig.devBits();
 			// M3.3 mode bits (read every frame): switching the resolve drops the history once (its data target differs)
 			int mode = CloudConfig.modeBits();
-			boolean modeChanged = lastMode < 0 || ((mode ^ lastMode) & CloudConfig.MODE_STABLE) != 0;
+			boolean realistic = CloudConfig.realistic();
+			boolean modeChanged = lastMode < 0 || ((mode ^ lastMode) & CloudConfig.MODE_STABLE) != 0 || realistic != lastRealistic;
 			lastMode = mode;
+			lastRealistic = realistic;
 			int style = blocky() ? 1 : 0;
 			if (style != lastStyle) modeChanged = true;
 			lastStyle = style;
@@ -308,10 +311,10 @@ public final class ShadeClouds {
 			boolean coherent = CloudConfig.coherent();
 			WEATHER.rainSoon = coherent ? CloudGame.rainSoon(mc, f.rain) : 0f;
 			WEATHER.biomeHumidity = coherent ? CloudGame.biomeHumidity(level, f) : CloudWeather.TEMPERATE;
-			WEATHER.update(days, f.rain, f.thunder, dt, snap, CloudConfig.SEED);
-			// (M3.3: mcopt.shade.clouds.freeze, read every frame, default false: the clouds stand still, no wind displacement at
-			// all, for look comparisons of variants shot one after another inside one session; the bench sets it)
-			float move = Boolean.getBoolean("mcopt.shade.clouds.freeze") ? 0f : dt;
+			// /tick freeze holds both weather transitions and wind. The bench switch only stops displacement for comparisons.
+			float tickDt = dt * mcopt.metal.shade.ShadeTicks.rate(level.tickRateManager());
+			WEATHER.update(days, f.skyRain(), f.thunder, tickDt, snap, CloudConfig.SEED);
+			float move = Boolean.getBoolean("mcopt.shade.clouds.freeze") ? 0f : tickDt;
 			float sx = WEATHER.windX * WEATHER.windSpeed * move, sz = WEATHER.windZ * WEATHER.windSpeed * move;
 			CloudParams p = PARAMS;
 			p.windX += sx;

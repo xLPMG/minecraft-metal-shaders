@@ -140,6 +140,10 @@ struct VlParams {
 	                  //     temporal pass's spatial filter, its neighbours' weight (1 = as before, 0 = the texel alone)
 	float4 air9;      // 512 (2026-11 clouds) x the golden-hour sky mist's share over the volumetric clouds, by their transmittance
 	                  //     (1 = everywhere, round 1; 0 = clear sky only: the clouds keep their own sunset colours), yzw reserved
+#ifdef MCOPT_GI
+	float4 traced;    // 528 (path-traced lighting's light-shaft preview, its march only: mcvl.m sends 544 bytes then) x indoor
+	                  //     (mcopt.shade.ptgi.test.shafts.indoor), yzw the traced volume's corner (blocks, camera-relative)
+#endif
 };
 // The shade grid (godrays v3): a camera-centred block of cells holding the share of sunlit points around each (R8, trilinear)
 #define VL_GRID_X 64
@@ -197,6 +201,33 @@ static inline float vlShadow(depth2d_array<float> map, sampler cmp, float3 c0, f
 	if (c1.z <= 0.0) return 0.0;
 	return map.sample_compare(cmp, shadeShadowUV(c1), 1u, c1.z);
 }
+#ifdef MCOPT_GI
+// Path-traced lighting's light-shaft preview (mcopt.shade.ptgi.test.shafts; this variant is built by the GI module only,
+// mcgishafts.h): inside the volume the GI module traced, the sun's visibility at camera-relative q comes from the traced
+// scene (fence rails, leaves and openings finer than the shadow map, beyond its range) instead of the shadow map; the
+// march, its medium and everything after it are unchanged. traced.yzw: the volume's corner (blocks, camera-relative), two
+// texels a block; within two blocks of its faces it fades back to the shadow map's value v. inside: how much of the
+// returned value is the traced one (0 outside the volume, 1 well inside).
+static inline float vlTracedShadow(float v, float3 q, texture3d<half> traced, constant VlParams &p, thread float &inside) {
+	float3 n = float3(traced.get_width(), traced.get_height(), traced.get_depth());
+	float3 g = (q - p.traced.yzw) * 2.0;
+	float3 faces = min(g, n - g) * 0.5;
+	inside = saturate(min(faces.x, min(faces.y, faces.z)) * 0.5);
+	if (inside <= 0.0) return v;
+	constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
+	return mix(v, float(traced.sample(lin, g / n).r), inside);
+}
+// Indoors the air's sun is gated by the sky light around the camera (shadeAirSun), because a shadow map cannot say which
+// air a window lights. Where the traced volume says it, the haze and mist scatter the sun there too, at this module's own
+// densities, colours and phase: on top of what airSun already lets through, (max(airSun, indoor) - airSun) of the sun on
+// the lit part inside the volume. Nothing where the gate is open (open air: airSun 1) or with indoor 0, and never more than
+// the haze would scatter in the open. hazeIn: the lit haze inside the volume times its extinction (rgb); mistIn: the lit
+// mist; phR: the haze's phase; mistK: the mist's phase x glow x albedo term, as the shadowed light below uses them.
+static inline float3 vlTracedIndoor(float airSun, float indoor, float3 sunColor, float3 hazeIn, float mistIn, float phR, float mistK) {
+	float gate = max(airSun, indoor) - airSun;
+	return gate > 0.0 ? sunColor * (3.14159265 * gate) * (hazeIn * (phR * 2.0) + mistIn * mistK) : float3(0.0);
+}
+#endif
 
 // Procedural caustics on the water surface plane (original): a domain-warped sum of three sines whose zero set forms a
 // bright web with sharp ridges (r^4: mean about 0.21, 17% of the plane above 0.5). Two scales multiplied: broad cells
@@ -364,6 +395,12 @@ kernel void vl_shade_grid(uint3 tid [[thread_position_in_grid]], uint ltid [[thr
 			float3 m2 = float3(f.shadowViewProj[1][0][2], f.shadowViewProj[1][1][2], f.shadowViewProj[1][2][2]);
 			float zB = 1.0 / max(length(m2), 1e-6), dmax = p.air7.y;
 			float3 colY = f.shadowViewProj[1][1].xyz;
+			// A grazing ray can hit a neighbouring terrace well within dmax. Start the column
+			// above those steps and ease in the first block of cover. Redistributing the taps
+			// keeps a probe in low oak crowns (~3.3 blocks), below the taller ones at ~6 and ~10.
+			float low = 1.0 - smoothstep(0.12, 0.28, f.lightDirWorld.y);
+			float minHeight = 2.25 + 0.25 * low;
+			lo = max(lo, minHeight);
 			for (int i = 0; i < cols; i++) {
 				float3 hBase = hC;
 				if (cols > 1) {
@@ -374,8 +411,12 @@ kernel void vl_shade_grid(uint3 tid [[thread_position_in_grid]], uint ltid [[thr
 				float col = 1.0;
 				for (int j = 0; j < taps && col > 0.02; j++) {
 					float s = float(j) / float(taps - 1);
-					float3 hq = hBase + colY * (lo + s * s * (up - lo));
-					col = min(col, dmax > 0.0 ? vlGridTapNearClip(hq, map, zB, dmax) : vlGridTapClip(hq, map));
+					float height = lo + s * s * (up - lo);
+					if (height <= minHeight) continue;
+					float3 hq = hBase + colY * height;
+					float sunlit = dmax > 0.0 ? vlGridTapNearClip(hq, map, zB, dmax) : vlGridTapClip(hq, map);
+					float overhead = smoothstep(minHeight, minHeight + 1.0 + 0.5 * low, height);
+					col = min(col, 1.0 - overhead * (1.0 - sunlit));
 				}
 				open += col;
 			}
@@ -429,7 +470,12 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
                         constant VlState &st [[buffer(1)]], depth2d<float> depth [[texture(0)]], texture2d<half> prevSky [[texture(1)]],
                         depth2d_array<float> map [[texture(16)]], sampler cmp [[sampler(12)]],
                         constant ShadeLook &sl [[buffer(17)]], constant ShadeResources &sr [[buffer(19)]],
+#ifdef MCOPT_GI
+                        texture3d<half> shadeGrid [[texture(2)]], texture2d<half> skyLut [[texture(17)]], sampler lutS [[sampler(13)]],
+                        texture3d<half> traced [[texture(3)]]) {
+#else
                         texture3d<half> shadeGrid [[texture(2)]], texture2d<half> skyLut [[texture(17)]], sampler lutS [[sampler(13)]]) {
+#endif
 	float2 scale = p.size.zw / p.size.xy;
 	// the full-res pixel this VL pixel stands for (the same one the upsample assumes)
 	uint2 fpx = uint2(min(floor(in.position.xy * scale), p.size.zw - 1.0));
@@ -502,16 +548,20 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 		float trans = 1.0, mistAll = 0.0, mistLit = 0.0, forestLit = 0.0, forestAll = 0.0;
 		float forestOD = 0.0, mistOD = 0.0;
 		float hazeAll = 0.0, hazeLit = 0.0;
+#ifdef MCOPT_GI
+		float hazeIn = 0.0, mistIn = 0.0, tracedIn = 0.0;
+#endif
 		float apAll = 0.0, apLit = 0.0;
 		float lumR = dot(sigR, float3(0.2126, 0.7152, 0.0722));
 		float prevB = 0.0;
 		float forestCanopyK = mix(p.air5.z, 1.0, saturate(canopy));
+		bool forestFade = p.air5.y > p.air5.x;
 		bool skyForestOnly = skyPx && p.air2.y == 0.0 && p.air8.y <= 0.0;
 		float tStop = D;
 		if (skyPx && p.air6.w > 0.0 && p.air2.y == 0.0 && p.air4.x <= 0.0) {
 			float3 ex = select(-p.grid.xyz, p.grid.xyz + gridSpan, dir > 0.0) / max(abs(dir), 1e-6);
 			float tGrid = local > 0.0 ? min(min(ex.x, min(ex.y, ex.z)) + 1.0, D) : 0.0;
-			if (p.air5.y > p.air5.x) tGrid = min(tGrid, p.air5.y);
+			if (forestFade) tGrid = min(tGrid, p.air5.y);
 			if (p.air8.y <= 0.0) {
 				tStop = tGrid;
 			} else if (dir.y > 1e-4) {
@@ -533,14 +583,15 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 			float fR = float(exp2(half(-max(y - y0R, 0.0) * invHR)));
 			float dM = sigM * float(exp2(half(-max(y - y0M, 0.0) * invHM)));
 			float dF = 0.0;
-			if (local > 0.0) {
+			// Beyond the fade end the forest contributes exactly zero, even inside the shade grid.
+			if (local > 0.0 && forestCanopyK != 0.0 && (!forestFade || t < p.air5.y) && (p.air3.z <= 0.0 || t > 0.0)) {
 				float3 g = (dir * t - p.grid.xyz) * invGridSpan;
 				float3 edge = min(g, 1.0 - g) * gridSpan;
 				float inGrid = saturate(min(edge.x, min(edge.y, edge.z)) * 0.125);
 				float shade = p.air4.x;
 				if (inGrid > 0.0) shade = mix(p.air4.x, max(saturate((p.air3.y - float(shadeGrid.sample(gridLin, g + gridWrap).r)) * litK), p.air4.x), inGrid);
 				dF = local * shade * (p.air3.z > 0.0 ? saturate(t / p.air3.z) : 1.0) * forestCanopyK;
-				if (p.air5.y > p.air5.x) dF *= 1.0 - smoothstep(p.air5.x, p.air5.y, t);
+				if (forestFade) dF *= 1.0 - smoothstep(p.air5.x, p.air5.y, t);
 			}
 			float ext = lumR * fR + dM + dF * p.mist.w;
 			// (2.0.1 opt) midpoint rule: single FP16 exp2, zero division; stepT = midT * midT is exact exp(-ext * dt)
@@ -565,6 +616,9 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 				rFrac = fract(rFrac + 0.618034);
 			}
 			float v = shadows ? vlShadow(map, cmp, q0, q1, farOnly) : 1.0;
+#ifdef MCOPT_GI
+			v = vlTracedShadow(v, dir * t, traced, p, tracedIn);
+#endif
 			if (vlClouds && v > 0.0) {
 				if (i - cloudAt >= cloudEvery) {
 					cloudHeld = shadeCloudShadowRay(cloudRay, t, sl, sr.cloudShadow);
@@ -578,6 +632,10 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 			hazeLit += v * segR;
 			mistAll += dM * seg;
 			mistLit += v * dM * seg;
+#ifdef MCOPT_GI
+			hazeIn += tracedIn * v * segR;
+			mistIn += tracedIn * v * dM * seg;
+#endif
 			apAll += dt;
 			apLit += v * dt;
 			forestLit += v * dF * seg;
@@ -592,6 +650,9 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 		float glow = 1.0 + sl.fogMisc.w;
 		float3 E = f.sunColor.rgb * (3.14159265 * shadeAirSun(sl));
 		float3 shadowed = E * ((hL - hA) * (phR * 2.0) + (mistLit - mistAll) * (phM * glow * alM / (1.0 - 0.5 * alM)));
+#ifdef MCOPT_GI
+		shadowed += vlTracedIndoor(shadeAirSun(sl), p.traced.x, f.sunColor.rgb, hazeIn * sigR, mistIn, phR, phM * glow * alM / (1.0 - 0.5 * alM));
+#endif
 		if (!skyPx && apLit < apAll * 0.999) shadowed -= shadeAerialSunGlow(dir * dist, skyLut, lutS, f, sl) * ((apAll - apLit) / apAll);
 		if (skyPx) shadowed *= p.air2.y;
 		float skyMistK = p.air8.y;

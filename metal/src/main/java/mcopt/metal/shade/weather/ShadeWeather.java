@@ -58,8 +58,9 @@ import mcopt.metal.shade.ShadeMsl;
  * <li>{@code mcopt.shade.snowLine} (2026-10-11, true): snow cover only above the camera biome's snow line, rain's wetness and
  * puddles only below it ({@link #SNOW_LINE}); false = M3's look (the whole terrain takes what falls at the camera). (1.1) live
  * (the shaders gate it by a bit of ShadeFrame.wxLine).</li>
- * <li>{@code mcopt.shade.rainSlant} (true): rain leans with the wind (more in thunderstorms). (1.1) live off: the slanted
- * vertex stage is compiled at startup only while it is on there; off then leaves the rain upright (slant 0).</li>
+ * <li>{@code mcopt.shade.rainSlant} (true, live): rain leans with the wind (more in thunderstorms).</li>
+ * <li>Live rain options: {@code mcopt.shade.user.rainStyle} (soft, classic, detailed, off), {@code rainSplashes}
+ * (50 percent of ground splashes) and {@code rainRipples} (35 percent ring strength on puddles and water).</li>
  * <li>{@code mcopt.shade.lightning} (true): bolts light the scene and the sky, and glow (the game's "Hide Lightning Flashes"
  * option turns the flash light off). (1.1) live off: no flash light (the code stays compiled; the bolts still glow).</li>
  * <li>{@code mcopt.shade.colorShadows} (true) and {@code mcopt.shade.colorShadowRes} (1024; 2048 on ultra): coloured light
@@ -161,11 +162,18 @@ public final class ShadeWeather {
 	// ---- state (render thread) -----------------------------------------------------------------------------------------
 	/** Smoothed: wetness, puddles, snow cover, rain intensity. */
 	static float wetness, puddles, snow, rain;
+	/** (#107) Smoothed dry-biome factor (0 = wet biome, 1 = deep inside a desert/savanna/badlands). */
+	static float biomeDry;
+
+	/** (#107) Smoothed dry-biome fraction around the camera, 0..1. */
+	public static float biomeDry() {
+		return biomeDry;
+	}
 	/** Wind direction (radians from +x toward +z), slant, gust; snowfall at the camera 0..1 (smoothed: snow flakes' look). */
 	static float windAngle, slant, gust, snowfall;
-	/** (1.2.7) windAngle's eased value (radians, unwrapped) and the time of its last step (0: not yet). */
+	/** (1.2.7) windAngle's eased value (radians, unwrapped) and the weather's seconds at its last step (NaN: not yet). */
 	private static double windEase;
-	private static long windNanos;
+	private static double windSeconds = Double.NaN;
 
 	/** (1.2.7) The wind's direction (radians from +x toward +z), for the waving foliage. */
 	public static float windAngle() {
@@ -211,22 +219,36 @@ public final class ShadeWeather {
 	 */
 	static void step(float dt, float rainTarget, float snowTarget, boolean snowing, float line, float camY, float thunder, float dayIndex,
 	                 float seconds, boolean snap) {
+		step(dt, rainTarget, snowTarget, snowing, line, camY, thunder, dayIndex, seconds, snap, 0f);
+	}
+
+	/**
+	 * (#107) Same as {@link #step} with {@code dryTarget} (0..1, 9-point dry-biome fraction around the camera).
+	 * Smoothly eases {@link #biomeDry()} over 3.5 s and gently accelerates ground drying inside dry biomes.
+	 */
+	public static void step(float dt, float rainTarget, float snowTarget, boolean snowing, float line, float camY, float thunder, float dayIndex,
+	                        float seconds, boolean snap, float dryTarget) {
 		float s = dt * timeScale(); // (1.1) live
+		float dryClamped = Math.clamp(dryTarget, 0f, 1f);
 		// wetness: soaks in over ~20 s of rain, dries over a couple of minutes; puddles fill once the ground is wet and dry
 		// slower still; snow builds over ~40 s and lingers for minutes
 		float wetTarget = rainTarget;
 		float puddleTarget = rainTarget > 0.05f ? Math.min(Math.max((wetness - 0.35f) / 0.65f, 0f), rainTarget) : 0f;
 		if (snap) {
+			biomeDry = dryClamped;
 			wetness = wetTarget;
 			puddles = wetTarget;
 			snow = snowTarget;
 			rain = rainTarget;
 			snowfall = snowing && snowTarget > 0.05f ? 1f : 0f;
 		} else {
+			biomeDry = approach(biomeDry, dryClamped, dt, 3.5f, 3.5f);
+			// (#107) Inside dry biomes (deserts/savannas), dry lingering wetness/puddles faster so wet borders don't follow the player for 2 minutes.
+			float dryBoost = 1f + 4f * biomeDry;
 			// (FT2.8, audit idx 90) drying toward slightly below 0, clamped: the values reach exactly 0 in finite time (puddles ~3.4
 			// minutes sooner than the exponential's tail under 0.003, snow ~7), so the terrain's lean dry variant comes back that much earlier
-			wetness = dryTo(wetness, wetTarget, s, 14f, 75f);
-			puddles = dryTo(puddles, puddleTarget, s, 10f, 110f);
+			wetness = dryTo(wetness, wetTarget, s, 14f, 75f / dryBoost);
+			puddles = dryTo(puddles, puddleTarget, s, 10f, 110f / dryBoost);
 			snow = dryTo(snow, snowTarget, s, 30f, 240f);
 			rain = approach(rain, rainTarget, dt, 1.5f, 3f);
 			snowfall = approach(snowfall, snowing && snowTarget > 0.05f ? 1f : 0f, dt, 1.5f, 1.5f);
@@ -257,10 +279,11 @@ public final class ShadeWeather {
 		// 1.2.7 (audit B11/D3): eased toward that along the shorter arc over a few seconds. It used to jump in one frame at every
 		// game day (a new hashed direction) and every hour (the wall clock's wrap): the rain's slant flipped, and with 1.2.7 every
 		// plant and leaf swung to the new lean at once
-		long now = System.nanoTime();
-		if (windNanos == 0) windEase = target;
-		else windEase += Math.IEEEremainder(target - windEase, Math.PI * 2) * (1 - Math.exp(-Math.min(1.0, (now - windNanos) / 1e9) / 6.0));
-		windNanos = now;
+		// The easing runs on the same seconds (ShadeFrameUpdater: at the level's tick rate, wrapped every hour), so the lean stops
+		// with them under /tick freeze instead of catching up with the target for a few more seconds
+		if (Double.isNaN(windSeconds)) windEase = target;
+		else windEase += Math.IEEEremainder(target - windEase, Math.PI * 2) * (1 - Math.exp(-Math.min(1.0, Math.floorMod((long) Math.round((seconds - windSeconds) * 1e6), 3_600_000_000L) / 1e6) / 6.0));
+		windSeconds = seconds;
 		windAngle = (float) windEase;
 		gust = (float) (0.5 + 0.5 * Math.sin(seconds * 0.71) * Math.sin(seconds * 0.23 + 1.3));
 		slant = rainSlant() ? (0.12f + 0.22f * thunder) * (0.75f + 0.5f * gust) : 0f;
@@ -276,9 +299,26 @@ public final class ShadeWeather {
 		return Live.b("mcopt.shade.snowLine", SNOW_LINE);
 	}
 
-	/** (1.1) live off: mcopt.shade.rainSlant (the slanted rain stage exists only when it was on at startup, SLANT). */
+	/** The weather vertex stage always reads the packed slant, even if it was zero at startup. */
 	static boolean rainSlant() {
-		return SLANT && Live.b("mcopt.shade.rainSlant", true);
+		return Live.b("mcopt.shade.rainSlant", true);
+	}
+
+	private static int rainStyle() {
+		return switch (Live.s("mcopt.shade.user.rainStyle", "soft")) {
+			case "classic" -> 1;
+			case "detailed" -> 2;
+			case "off" -> 3;
+			default -> 0;
+		};
+	}
+
+	public static boolean hideRainColumns() {
+		return ON && rainStyle() == 3;
+	}
+
+	public static int rainSplashesPct() {
+		return Math.clamp(Live.i("mcopt.shade.user.rainSplashes", 50), 0, 100);
 	}
 
 	/** (1.1) live off: mcopt.shade.lightning, the flash light (its code compiled only when it was on at startup, LIGHTNING). */
@@ -386,11 +426,17 @@ public final class ShadeWeather {
 	 * 4 = (2026-10-12) mcopt.shade.wetVegLight (true, read every frame): grass and leaves darken a third as much when wet (water
 	 * beads on blades; porous stone, dirt and wood keep the full darkening); 8 = (2026-10-12) mcopt.shade.wetVegPuddles (true, read
 	 * every frame): grass tops hold about a third of the puddles, shallower (blades stand out of the water: x0.7).
+	 * Bits 4..5 select falling rain, 6..12 are ripple strength in percent. Bit 13 distinguishes a live zero from older
+	 * fixtures (detailed rain, full ripples). All 14 bits are exact in the existing float.
 	 */
 	public static void packLine(ByteBuffer b, int at) {
 		boolean on = ON && snowLine(); // (1.1) live
 		int bits = (on ? 1 : 0) | (flag("mcopt.shade.wetWalls", true) ? 2 : 0) | (flag("mcopt.shade.wetVegLight", true) ? 4 : 0)
 			| (flag("mcopt.shade.wetVegPuddles", true) ? 8 : 0);
+		if (ON) {
+			int rainRipplesPct = Math.clamp(Live.i("mcopt.shade.user.rainRipples", 35), 0, 100);
+			bits |= (rainStyle() << 4) | (rainRipplesPct << 6) | 8192;
+		}
 		put4(b, at, on ? snowFloor : -1e4f, on ? rainTop : 1e4f, LINE_BAND, bits);
 	}
 

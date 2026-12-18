@@ -37,11 +37,19 @@
 #define SHADE_ENT_DL_ARGS
 #endif
 
+#if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
+#define SHADE_ENT_CL_PARAMS , constant ShadeColorLights &cl, texture3d<float> clFine, texture3d<float> clOre
+#define SHADE_ENT_CL_ARGS , mcoptCL, mcoptCLFine, mcoptCLOre
+#else
+#define SHADE_ENT_CL_PARAMS
+#define SHADE_ENT_CL_ARGS
+#endif
+
 // MCOPT_HAND: the hand draws after the final pass into the display-referred main target: shade in HDR, then the same display
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
 #ifdef MCOPT_HAND
-	return float4(shadeLinearToSrgbExact(saturate(shadeDisplay(preExposed, L))), alpha);
+	return float4(shadeLinearToSrgbExact(saturate(shadeDisplayFinal(preExposed, L))), alpha);
 #else
 	return float4(preExposed, alpha);
 #endif
@@ -49,12 +57,34 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 
 // vanilla: the game's final colour (display-referred sRGB, fogged), only its alpha is kept (and its colour outside the
 // overworld); albedoSrgb: texture x raw vertex colour x ColorModulator (display-encoded, as vanilla multiplies it); overlay:
-// vanilla's overlay texel (rgb, a = 1 - overlay strength; (0,0,0,1) for none); p: camera-relative world position; nv: world
+// vanilla's overlay texel (rgb, a = 1 - overlay strength; (0,0,0,1) for none); uvSize: the texture coordinates (xy) and the
+// texture's size in texels (zw; the glow squid's look, shade_selflit.metal); p: camera-relative world position; nv: world
 // normal (0: derive one); light: lightmap coordinates / 240 (x block, y sky); fog: x/y environmental start/end, z/w render
 // distance start/end (the Fog uniform).
-static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
+#ifdef MCOPT_GI_ENTITY
+struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
+#endif
+#ifdef MCOPT_GI
+// The particles' GI variant (ShadeEntity, capture formats): the light volume of mcopt.shade.ptgi.test.translucents at
+// fragment texture 38, read only while giControl.y carries a half above its bits (ShadePixelGi, after the resolve that
+// filled it); otherwise the particle is lit exactly as without it.
+#ifdef MCOPT_GI_PARTICLE
+#define SHADE_ENT_GI_PARAMS , texture3d<half> giVolume
+#else
+#define SHADE_ENT_GI_PARAMS
+#endif
+#endif
+static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS) {
+#ifdef MCOPT_GI
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS SHADE_ENT_GI_PARAMS
+#ifdef MCOPT_GI_ENTITY
+                               , thread ShadeEntityGi &gi
+#endif
+                               ) {
+#else
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS) {
+#endif
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
 #ifdef MCOPT_HAND
@@ -86,36 +116,143 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	int debug = f.flags.w;
 	if (debug == 3) albedo = half3(0.45h);
 	half block = half(saturate(light.x)), sky = half(saturate(light.y));
+	// Self-lit mobs, the glow squid and the glow particles (shade_selflit.metal; marked by ShadeSelfLitMixin and
+	// ShadeGlowParticleMixin in the lightmap coordinates' low nibbles): lit by the world's light where they stand, and their
+	// own light added below in their own colours, instead of the block light their renderer asks for, which is the amber of
+	// torches here.
+	float3 selfGlow = float3(0.0);
+	float selfAlpha = 1.0, selfLit = 1.0, selfLevel = 0.0;
+	bool selfWet = false; // a glow squid in water
+	half selfSky = 0.0h;  // its sky light (whether the water above it is open to the sky)
+	int selfKind = 0;
+	if (kind == SHADE_ENT_ENTITY || kind == SHADE_ENT_PARTICLE) {
+		ShadeSelf self = shadeSelfRead(light, L);
+		selfKind = self.kind;
+		if (self.kind != 0) {
+			block = self.block;
+			sky = self.sky;
+			// (a particle faces the camera: no face shading)
+			half form = kind == SHADE_ENT_PARTICLE ? half(1.0) : mix(half(1.0), shadeVanillaFace(half3(n), f.flags.x), half(0.7));
+#ifdef SHADE_GLOW_SQUID
+			if (self.kind == 2 && kind == SHADE_ENT_ENTITY && debug == 0) {
+				ShadeSquid squid = shadeSquidLook(albedoSrgb.rgb, uvSize, n, p, float(form), self, f, L);
+				albedo = mix(shadeToLinear(half3(saturate(overlay.rgb))), squid.albedo, half(saturate(overlay.a)));
+				selfAlpha = squid.alpha;
+				selfLit = squid.lit;
+				selfLevel = squid.level;
+				selfGlow = squid.glow;
+				selfWet = self.wet;
+				selfSky = self.sky;
+			} else
+#endif
+			{
+				selfGlow = shadeSelfGlow(albedo, self, form, f, L);
+			}
+		}
+	}
 	float ex = shadeExposure(f, g);
-	// full-bright particles (flames, lava drips, sparks, enchanting glyphs: the game gives them lightmap 15/15) glow
-	if (kind == SHADE_ENT_PARTICLE && light.x > 0.99 && light.y > 0.99) {
-		float3 rad = float3(albedo) * float3(f.ambientBlock.xyz) * 2.6 + float3(albedo) * 0.6;
+	// full-bright particles (flames, lava drips, sparks, enchanting glyphs: the game gives them lightmap 15/15) glow; not the
+	// marked glow particles, whose coordinates reach 15/15 too (their own light is added below, in their own colours)
+	if (kind == SHADE_ENT_PARTICLE && selfKind == 0 && light.x > 0.99 && light.y > 0.99) {
+		float3 rad = albedo.b > albedo.r * 1.35h
+			? float3(albedo) * 7.5
+			: float3(albedo) * float3(f.ambientBlock.xyz) * 3.8 + float3(albedo) * 0.9;
 		return shadeEntityOut(shadeFinish2(rad, 0.0, f, L, ex), vanilla.a, L);
 	}
 	half3 hn = half3(n);
 	half shadow;
-	float3 radiance;
-	if (dimsLit) { // the Nether (no shadows) / the End (its key light's shadow map)
-		shadow = f.flags.x == SHADE_DIM_END ? shadeShadow(shadowMap, cmp, f, p, hn, thin) : half(1.0);
-		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L);
-	} else {
-#ifndef MCOPT_HAND
-		// (FT2.8, audit idx 99) the receiver 0.1 block toward the light: the entity casters are last frame's positions, so a mob,
-		// player, horse or boat moving away from the light was shadowed by its own one-frame-old copy (its sun-facing side dark
-		// or banded at sunset; the depth tolerance was ~0.07 block, a sprint is ~0.09 block per frame at 60 fps)
-		float3 ps = p + f.lightDirWorld.xyz * 0.1;
-#else
-		float3 ps = p;
+#ifdef MCOPT_GI_ENTITY
+	float weight = 0;
+	float3 replaced = 0;
+	float transmission = 1;
+	if (L.giControl.x > .5 && L.giControl.z > .5 && (f.flags.x == SHADE_DIM_OVERWORLD || dimsLit)
+			&& debug == 0 && shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) {
+		float3 local = p - L.giScene.xyz, edge = min(local, L.giScene.w - local);
+		weight = smoothstep(1.0, 3.0, min3(edge.x, edge.y, edge.z));
+	}
 #endif
+	float3 radiance;
+#ifndef MCOPT_HAND
+	// Entity casters are a frame old. Move the receiver 0.1 block toward the sun or the End's key light to avoid self-shadow.
+	float3 ps = p + f.lightDirWorld.xyz * 0.1;
+#else
+	float3 ps = p;
+#endif
+	if (dimsLit) { // the Nether (no shadows) / the End (its key light's shadow map)
+		shadow = f.flags.x == SHADE_DIM_END ? shadeShadow(shadowMap, cmp, f, ps, hn, thin) : half(1.0);
+#ifdef MCOPT_GI
+		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L
+#ifdef MCOPT_GI_ENTITY
+			, weight > 0 ? &replaced : nullptr, weight > 0 && L.giControl.w > .5
+#endif
+		);
+#else
+		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L);
+#endif
+	} else {
 		shadow = sky <= 0.3h ? half(1.0) : shadeShadow(shadowMap, cmp, f, ps, hn, thin);
 #ifndef MCOPT_HAND
 		// M3 clouds: the volumetric clouds' shadow on mobs like on the terrain (1 when the clouds are off; not the hand: hand-space p)
-		if (sky > 0.3h) shadow *= half(shadeCloudShadow(p, L, R.cloudShadow));
+		if (sky > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, L, R.cloudShadow));
 #endif
+#ifdef MCOPT_GI
+#ifdef MCOPT_GI_PARTICLE
+		// The traced light where the particle stands, for its facing (giTranslucentLight, ptgi_guides.metal), in place of the
+		// raster's sky, fill and block light, as composition does for a receiver; the sun and moving lights stay the raster's.
+		float3 particleReplaced = 0;
+		float4 particleTraced = 0;
+		float particleMark = fract(L.giControl.y); // .5 the volume; test aids: .25 the light coordinates, .75 the raster's light
+		if (particleMark > .4 && particleMark < .6 && L.giControl.z > .5 && debug == 0 && !SHADE_CAMERA_UNDERWATER(f) &&
+		    shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) {
+			particleTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
+		}
+#endif
+#ifdef MCOPT_HAND
+		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
+#ifdef MCOPT_GI_ENTITY
+			, 1.0, float3(0.0), 0.0h, false, 0.0h, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
+#endif
+		);
+#else
+		half weak = 0.0h;
+#ifdef SHADE_COLOR_LIGHT
+		if (L.dt.z > 0.0 && block > 0.0h && sky < half(5.0 / 15.0)) {
+			float3 local = p + f.cameraFract.xyz;
+			float3 base = floor(local);
+			float coverage = shadeClWeakAt(cl, clFine, int3(f.cameraBlock.xyz) + int3(base), local - base, float(block), float(sky));
+			weak = shadeCaveWeakBlend(sky, half(coverage), L);
+		}
+#endif
+		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p, weak, false
+#ifdef MCOPT_GI_ENTITY
+			, 0.0h, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
+#endif
+#ifdef MCOPT_GI_PARTICLE
+			, 0.0h, particleTraced.w > 0.0 ? &particleReplaced : nullptr, L.giControl.w > .5
+#endif
+		);
+#endif
+#ifdef MCOPT_GI_PARTICLE
+		if (particleTraced.w > 0.0) radiance = max(radiance + particleTraced.w * (float3(albedo) * particleTraced.rgb - particleReplaced), 0.0);
+		// (mcopt.shade.ptgi.test.translucents.particleDebug, a test aid: what the particle's raster light is made of)
+		if (particleMark > .2 && particleMark < .3) return shadeEntityOut(float3(float(block), float(sky), 0.0), vanilla.a, L);
+		if (particleMark > .7) return shadeEntityOut(radiance / max(float3(albedo), 0.02) * ex, vanilla.a, L);
+#endif
+#else
 #ifdef MCOPT_HAND
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L);
 #else
-		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p);
+		half weak = 0.0h;
+#ifdef SHADE_COLOR_LIGHT
+		if (L.dt.z > 0.0 && block > 0.0h && sky < half(5.0 / 15.0)) {
+			float3 local = p + f.cameraFract.xyz;
+			float3 base = floor(local);
+			float coverage = shadeClWeakAt(cl, clFine, int3(f.cameraBlock.xyz) + int3(base), local - base, float(block), float(sky));
+			weak = shadeCaveWeakBlend(sky, half(coverage), L);
+		}
+#endif
+		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p, weak);
+#endif
 #endif
 		// (FT2.7, audit idx 74) a lightning flash lights mobs, players and chests like the terrain (weather_surface.metal shadeWxFlash):
 		// they stood dark on the flashing ground. Not the hand's normal (hand space): a fixed 0.65 there
@@ -129,24 +266,105 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 			radiance += float3(albedo) * float3(0.78, 0.86, 1.0) * (L.flash.w * ndl * float(gk * gk));
 		}
 	}
+	// (the glow squid's clear body, below) the world's light on it: taken before the dynamic lights, the glow squid's own among them
+#ifdef SHADE_GLOW_SQUID
+	bool selfClear = min(selfAlpha, selfLit) < 1.0;
+	float selfWorld = selfClear ? max(shadeLuma(radiance), 0.0) : 0.0;
+#endif
 	int dynKind = kind == SHADE_ENT_PARTICLE ? SHADE_DYN_PARTICLE : kind == SHADE_ENT_HAND ? SHADE_DYN_HAND : SHADE_DYN_ENTITY;
 	radiance += shadeDynamicLights(shadeDynIn(p, n, float3(albedo), frag.xy, sky, block, dynKind), f, L, &R);
 #ifdef SHADE_DYNLIGHT
 	// the dynamic lights as the terrain takes them (irradiance volume, per pixel). Not the hand: its p is hand space, and
 	// m3-lights' DynLightEntityRendererMixin already raised the local player's packed light (block light here) to the
 	// dynamic level at the player.
-	if (kind != SHADE_ENT_HAND) radiance += float3(albedo) * f.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+#ifdef MCOPT_GI
+	if (kind != SHADE_ENT_HAND) {
+		float3 moving = float3(albedo) * shadeCaveDynamicColor(sky, f, L) * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+		radiance += moving;
+#ifdef MCOPT_GI_ENTITY
+		if (weight > 0.0 && (uint(L.giControl.y) & 4u) != 0) replaced += moving;
 #endif
+	}
+#else
+	if (kind != SHADE_ENT_HAND) radiance += float3(albedo) * shadeCaveDynamicColor(sky, f, L)
+		* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+#endif
+#endif
+#if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
+	if (cl.ore.w > 0.0 && debug == 0)
+		radiance += float3(albedo) * shadeOreLightAt(cl, clOre, int3(f.cameraBlock.xyz), f.cameraFract.xyz, p, sky);
+#endif
+#ifdef SHADE_GLOW_SQUID
+	float selfOwn = 0.0; // how much of what one sees of the glow squid's clear body is its own light, not the world's
+	if (selfClear) {
+		// The glow squid's clear body has two opacities: one where its own light is what one sees of it, in the dark, and
+		// one where the world's light is (half way where that light on it is half its glow's level). A blended mob is drawn
+		// before the water, which then fails the depth test behind it (the game's own order, as with a slime): through a
+		// clear squid in daylight one sees the lake's bed with no water on it.
+		// In the dark that does not show, and its arms' roots inside its body are what one wants to see.
+		selfOwn = selfLevel / max(selfLevel + 2.0 * selfWorld, 1e-4);
+		selfAlpha = mix(selfLit, selfAlpha, selfOwn);
+		selfGlow *= 1.0 / max(selfAlpha, 0.05); // (blended over what is behind: the glow is not thinned with the body)
+	}
+#endif
+	radiance += selfGlow;
 #ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
+#ifdef MCOPT_GI
+	if (!dimsLit) radiance = shadeFogAir2(radiance, p, vanillaFog, 0.0, lut, lutS, f, L, &R
+#ifdef MCOPT_GI_ENTITY
+		, false, weight > 0.0 ? &transmission : nullptr
+#endif
+	); // (with the clouds' aerial view) Nether/End: the final pass fogs
+#else
 	if (!dimsLit) radiance = shadeFogAir2(radiance, p, vanillaFog, 0.0, lut, lutS, f, L, &R); // (with the clouds' aerial view) Nether/End: the final pass fogs
 #endif
+#endif
+	#ifdef MCOPT_GI_ENTITY
+	if (weight > 0.0 && dot(n, n) > .5) {
+		float3 viewTransmission = transmission * shadeFogTransmission(vanillaFog * f.fogColor.a, f);
+		gi.material = half4(half3(float3(albedo) * viewTransmission), giPackEntityNormal(n));
+		gi.depth = frag.z;
+		gi.replaced = half4(half3(clamp(replaced * (ex * viewTransmission), -60000.0, 60000.0)), half(weight));
+	}
+#endif
 	float3 rgb = shadeFinish2(radiance, vanillaFog, f, L, ex);
+#if !defined(MCOPT_HAND) && defined(SHADE_GLOW_SQUID)
+	// What stands behind the glow squid's clear body (shade_selflit.metal): the blur, painted on the body; or, with the blur off,
+	// what the blending finds there, except where the view goes up to the water's surface from below (the surface is drawn
+	// after the squid and fails the depth test behind it: the sky itself showed): there, the water at the end of sight
+	// (the game's fog colour, as on far terrain). (Not for a body that hides all but a fiftieth of it: the blur's taps
+	// would be paid for nothing one can see.) The blur only where the world's light is what one sees of the body: where
+	// its own light is (a glow squid in a dark cave, where it lives), the blending shows what is behind it. There the blur
+	// painted the dark around it on its body, hid its insides, and seen from above the water left grain on its arms. The
+	// surface's rule only where the squid has sky light: under a cave's roof the view up ends on rock, which the blending
+	// shows right, and painting the water there made a squid above the eye solid (with its opacity at 10 %, 90 % of it
+	// painted) and one at eye level clear: half a block of the eye's height switched it (mcopt.shade.glowSquid.openSky,
+	// ambientAway.w).
+	if (selfAlpha < 0.98) {
+		bool inWater = selfWet && SHADE_CAMERA_UNDERWATER(f); // eye and squid: blending is right, but for the surface above
+		float up = smoothstep(-0.02, 0.06, normalize(p).y);
+		float open = shadeLane3(f.ambientAway.w).x > 0.5 ? smoothstep(0.0, 2.0 / 15.0, float(selfSky)) : 1.0;
+		float painted = inWater ? up * open : 0.0; // how much of what shows through is painted on the body
+		float3 behind = float3(0.0);
+#ifdef MCOPT_HDR
+		float frost = shadeSquidBlur(f, L) ? (1.0 - selfOwn) * (inWater ? shadeLane3(f.ambientToward.w).z : 1.0) : 0.0;
+		if (frost > 0.004) { // the blur's share of it
+			painted = max(frost, painted);
+			behind = shadeSquidAround(p, frag.xy, R.prevScene, f, L) * (ex / (g.exposure.z > 1e-6 ? g.exposure.z : max(ex, 1e-6)));
+		} else
+#endif
+		if (painted > 0.0) behind = shadeFinish2(float3(0.0), 1.0, f, L, ex); // (in the dark too, where the view goes up: no taps)
+		painted *= 1.0 - selfAlpha;
+		rgb = (rgb * selfAlpha + behind * painted) / (selfAlpha + painted);
+		selfAlpha += painted;
+	}
+#endif
 	if (debug == 2) rgb = shadeVanillaOut(n * 0.5 + 0.5, L);
 	if (debug == 1) rgb = shadeVanillaOut(float3(0.25 + 0.75 * float(shadow)), L);
-	return shadeEntityOut(rgb, vanilla.a, L);
+	return shadeEntityOut(rgb, vanilla.a * selfAlpha, L);
 }
 
 #endif

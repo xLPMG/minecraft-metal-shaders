@@ -33,7 +33,7 @@ import java.util.Locale;
  * dropped).</li>
  * <li>{@code mcopt.shade.haze} (true): height haze, ground mist, border fog.</li>
  * <li>{@code mcopt.shade.light2} (true): lighting model v2.</li>
- * <li>{@code mcopt.shade.look} (epic): epic, storybook, natural or fantasy art preset (Fantasy).</li>
+ * <li>{@code mcopt.shade.look} (epic): epic, storybook, natural or fantasy (Fantasy) art preset.</li>
  * <li>{@code mcopt.shade.preset} (Shade.PRESET_DEFAULT, balanced): performance, balanced, quality or ultra (Shade.TIER: bloom
  * levels, HDR format and every module's defaults).</li>
  * <li>{@code mcopt.shade.dhBridge} (true): Distant Horizons' passes see a display-referred copy of the HDR sky and their
@@ -76,7 +76,8 @@ public final class ShadeConfig {
 		String v = System.getProperty("mcopt.shade.hdrFormat", "auto").trim().toLowerCase(Locale.ROOT);
 		if (v.equals("rg11b10f")) return 92;
 		if (v.equals("rgba16f")) return 115;
-		return Shade.TIER >= 1 ? 115 : 92;
+		// Keep RGBA16F when Distant Horizons is loaded so Performance retains direct HDR composite and TAA depth packing.
+		return Shade.TIER >= 1 || mcopt.metal.DhCompat.loaded() ? 115 : 92;
 	}
 
 	static boolean flag(String key, boolean fallback) {

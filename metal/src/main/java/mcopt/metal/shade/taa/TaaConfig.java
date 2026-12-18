@@ -71,12 +71,15 @@ public final class TaaConfig {
 	public static final float FLOOR = 0.6f;
 
 	public static final boolean ENABLED = Boolean.parseBoolean(System.getProperty("mcopt.shade.taa", "true"));
+	/** Compile DH reprojection and its sky fallback together. The direct composite uses the same switch. */
+	public static final boolean DH_FIX = !"false".equals(System.getProperty("mcopt.shade.dh.taaFix"));
 	public static final Preset PRESET = Preset.values()[mcopt.metal.shade.Shade.TIER];
 	public static final float SCALE_MAX = clamp(floatProp("mcopt.shade.scaleMax", PRESET.max), FLOOR, 1f);
 	public static final float SCALE_MIN = clamp(floatProp("mcopt.shade.scaleMin", PRESET.min), FLOOR, SCALE_MAX);
 	public static final float SCALE = clamp(floatProp("mcopt.shade.scale", PRESET.scale), SCALE_MIN, SCALE_MAX);
 	public static final boolean DRS = Boolean.parseBoolean(System.getProperty("mcopt.shade.drs", "true")) && SCALE_MIN < SCALE_MAX;
-	public static final int DRS_FPS = Math.max(20, Integer.getInteger("mcopt.shade.drsFps", PRESET.fps));
+	public static final int DRS_FPS = Math.max(20, Integer.getInteger("mcopt.shade.drsFps",
+		mcopt.metal.shade.Shade.TIER == 0 && mcopt.metal.shade.Shade.ENABLED && mcopt.metal.Profile.smallGpu() ? 60 : PRESET.fps));
 	public static final boolean STABLE = switch (System.getProperty("mcopt.shade.taaMode", "").toLowerCase(Locale.ROOT)) {
 		case "stable" -> true;
 		case "responsive" -> false;
@@ -239,9 +242,9 @@ public final class TaaConfig {
 
 	/** taa.metal as ShadeTaa compiles it ((FT2.8) -Dmcopt.shade.taaCompressTaps=true: the history's Catmull-Rom on compressed taps). */
 	public static String source() {
-		// (DH smear fix from #82, mcopt.shade.dh.taaFix, default on with Distant Horizons; .taaRef = assumed LOD distance in blocks, 250)
+		// .taaRef is the fallback distance for pixels without DH depth (including the bridge and RG11B10F).
 		String dh = "";
-		if (mcopt.metal.DhCompat.loaded() && !"false".equals(System.getProperty("mcopt.shade.dh.taaFix"))) {
+		if (DH_FIX && mcopt.metal.DhCompat.loaded()) {
 			float ref = 250f;
 			try {
 				ref = Float.parseFloat(System.getProperty("mcopt.shade.dh.taaRef", "250"));

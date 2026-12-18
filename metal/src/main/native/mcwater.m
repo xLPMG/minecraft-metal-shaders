@@ -17,7 +17,7 @@
 //  2. The bindings, fragment stage only, on every render encoder native shading binds (ShadeBindings.bind):
 //       texture(18)  sceneCopy  texture2d<half>  the copy of colour attachment 0 (a 1x1 dummy until the first capture)
 //       texture(19)  depthCopy  depth2d<float>   the copy of the depth attachment (a 1x1 dummy until the first capture)
-//       buffer(23)   ShadeWaterParams (144 bytes, setFragmentBytes): this frame's water sprite rectangles and state; its
+//       buffer(23)   ShadeWaterParams (176 bytes, setFragmentBytes): this frame's water sprite rectangles and state; its
 //                    state.x is 1 only after this frame's capture, so shaders never trust last frame's copies.
 //       texture(29)  (2026-11-06, water.metal SHADE_WATER_RHIST; only while its code is compiled in: params.rhist.w > 0) the
 //                    reflection's own history last frame wrote (RGBA16F, the world target's size), texture(30) this frame's
@@ -41,6 +41,7 @@ typedef struct {
 	float rhist[4];  // (2026-11-06) the reflection history: x weight (0 = off), y last frame's valid (set here), z this frame's tag (here), w box (> 0: compiled in)
 	float mirror[4]; // (2026-11-06) x the ripple-aware mirror normal's strength, y the reflection filter, z the panorama, w (1.2.8) the caustics' gain from above
 	float far[4];    // (1.2.9) the far water: x its distance (0 = off), y the near draw's fade band
+	float drift[4];  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance (blocks), y the next layer's further on, z / w their weights
 } WaterParams;
 
 typedef struct {
@@ -121,7 +122,7 @@ void mc_water_free(WaterState *s) {
 	free(s);
 }
 
-// This frame's parameters (36 floats: still, flow, state, tune, swell, swell2, swell3, rhist, mirror); state.x (copies valid) is cleared until the
+// This frame's parameters (44 floats, including far and drift). state.x (copies valid) is cleared until the
 // capture. Called once per frame, before anything draws: the reflection history's pair swaps roles here (rhist.y: what is now last
 // frame's was written by a capture last frame; rhist.z: the tag this frame's texels get, the opposite of last frame's).
 void mc_water_params(WaterState *s, const float *p) {
@@ -161,12 +162,65 @@ static id<MTLTexture> copyTarget(Ctx *ctx, id<MTLTexture> old, id<MTLTexture> li
 }
 
 // Binds the copies (or the dummies) and the parameters into enc's open render encoder, fragment stage.
+extern id<MTLTexture> mc_gipixel_water_light(void);
+id<MTLTexture> mc_water_gi_light(void) {
+	return water && water->params.state[0] > 0.5f ? mc_gipixel_water_light() : nil;
+}
+// The traced water mirror (mcopt.shade.ptgi.test.reflections), only beside the transported light above.
+extern id<MTLTexture> mc_gipixel_water_reflection(void);
+id<MTLTexture> mc_water_gi_reflection(void) {
+	return mc_water_gi_light() ? mc_gipixel_water_reflection() : nil;
+}
+// The refracted view through water (mcopt.shade.ptgi.test.refraction) and the caustics variant (.caustics), likewise.
+extern id<MTLTexture> mc_gipixel_water_refraction(void);
+extern int mc_gipixel_water_caustics(void);
+id<MTLTexture> mc_water_gi_refraction(void) {
+	return mc_water_gi_light() ? mc_gipixel_water_refraction() : nil;
+}
+int mc_water_gi_caustics(void) {
+	return mc_water_gi_light() && mc_gipixel_water_caustics();
+}
+// The still water above each column (mcopt.shade.ptgi.test.refraction) for the sun under water in every shaded terrain
+// pass, with its world corner (xyz, w the side) for fragment buffer 25.
+extern id<MTLTexture> mc_gipixel_water_columns(float *origin);
+id<MTLTexture> mc_water_gi_columns(void) {
+	return water ? mc_gipixel_water_columns(NULL) : nil;
+}
+// The traced glass mirror (mcopt.shade.ptgi.test.reflections.glass) for stained glass, with or without water in the scene.
+extern id<MTLTexture> mc_gipixel_glass_reflection(void), mc_gipixel_glass_info(void);
+extern id<MTLTexture> mc_gipixel_translucent_volume(void);
+id<MTLTexture> mc_water_gi_glass(void) {
+	return water && water->params.state[0] > 0.5f ? mc_gipixel_glass_reflection() : nil;
+}
+
 void mc_water_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
 	WaterState *s = water;
+	// The light volume for translucent surfaces and particles (mcopt.shade.ptgi.test.translucents, mcgitranslucent.h), with
+	// or without the water module.
+	id<MTLTexture> translucent = r ? mc_gipixel_translucent_volume() : nil;
+	if (translucent) [r setFragmentTexture:translucent atIndex:38];
 	if (!r || !s) return;
 	int valid = s->params.state[0] > 0.5f;
 	[r setFragmentTexture:valid ? s->color : s->dummyColor atIndex:18];
+	id<MTLTexture> traced = mc_water_gi_light();
+	if (traced) [r setFragmentTexture:traced atIndex:32];
+	id<MTLTexture> mirror = mc_water_gi_reflection();
+	// (texture 28: the coloured light volume binds its fine grid at fragment texture 33 after this, mc_cl_bind_render)
+	if (mirror) [r setFragmentTexture:mirror atIndex:28];
+	id<MTLTexture> bent = mc_water_gi_refraction();
+	if (bent) [r setFragmentTexture:bent atIndex:36];
+	float columnsOrigin[4];
+	id<MTLTexture> columns = mc_gipixel_water_columns(columnsOrigin);
+	if (columns) {
+		[r setFragmentTexture:columns atIndex:37];
+		[r setFragmentBytes:columnsOrigin length:sizeof(columnsOrigin) atIndex:25];
+	}
+	id<MTLTexture> glass = mc_water_gi_glass();
+	if (glass) {
+		[r setFragmentTexture:glass atIndex:34];
+		[r setFragmentTexture:mc_gipixel_glass_info() atIndex:35];
+	}
 	[r setFragmentTexture:valid ? s->depth : s->dummyDepth atIndex:19];
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? s->waves : s->dummyColor atIndex:20];
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? (s->detailBaked && s->detail ? s->detail : s->waves) : s->dummyColor atIndex:22];
@@ -182,7 +236,7 @@ void mc_water_bind(Enc *enc) {
 
 // The scene copy at the switch to translucent terrain: ends the open render encoder (stored), copies colour attachment 0
 // and the depth attachment, reopens the pass (loaded back) and binds the copies. Returns 1 when it did (the caller must
-// then restore its encoder state: pipeline, uniforms, scissor, vertex buffers, shade globals), 0 when there was nothing
+// then restore the frontend state, the native reopen hook restores shade globals), 0 when there was nothing
 // to copy (no open encoder, no depth or colour attachment, or a memoryless one), with the encoder untouched.
 int mc_water_capture(Enc *enc, WaterState *s) {
 	if (!enc->render || !enc->depth || enc->colorCount < 1 || !enc->colors[0]) return 0;
@@ -366,12 +420,13 @@ int mc_water_capture(Enc *enc, WaterState *s) {
 				}];
 			}
 		}
+		// reopenBind copies WaterParams by value. Publish validity before it binds the scene, depth and GI textures.
+		s->params.state[0] = 1.0f;
 		mc_reopen_why = "after water copy";
 		mc_render_reopen(enc);
+		if (!mc_reopen_hook) mc_water_bind(enc);
 	}
-	s->params.state[0] = 1.0f;
 	s->captures++;
-	mc_water_bind(enc);
 	return 1;
 }
 

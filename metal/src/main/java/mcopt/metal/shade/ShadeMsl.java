@@ -109,6 +109,16 @@ public final class ShadeMsl {
 		return prelude;
 	}
 
+	/** DH has no ShadeWaterParams block. Match near water's tuning at shader registration without another binding. */
+	public static String dhWaterDefines() {
+		return "#define SHADE_DH_TRANSLUCENT\n"
+			+ "#define SHADE_DH_SWELL_MASK " + Live.f("mcopt.shade.water.swellMask", 0.45f, 0f, 1f) + "\n"
+			+ "#define SHADE_DH_SWELL_FRESNEL " + Live.f("mcopt.shade.water.swellFresnel", 1f, 0f, 1f) + "\n"
+			+ "#define SHADE_DH_GLINT_SHARP " + Live.f("mcopt.shade.water.glintSharp", 0.3f, 0.1f, 2f) + "\n"
+			+ (ShadeWater.GLINT_GRAZE ? "#define SHADE_WATER_GLINT_GRAZE\n" : "")
+			+ (ShadeWater.EDGE_REFL ? "#define SHADE_WATER_EDGE_REFL\n" : "");
+	}
+
 	/**
 	 * mcopt 0.3 port: what goes in front of mcopt's own terrain library (own/terrain.metal, through ShadeTerrain.prefix):
 	 * MCOPT_SHADE (its fragment stages' slots kept clear of the shade globals, the shading varyings, the lightmap per pixel) and
@@ -130,6 +140,15 @@ public final class ShadeMsl {
 	 */
 	/** Own-terrain-only variant bit: no PBR instructions/registers at all without a loaded material pack. */
 	public static final int PBR_MATERIALS = 1 << 8;
+	/**
+	 * Own-terrain-only variant bit (experimental path-traced GI): MCOPT_GI, the receiver guides (ptgi_guides.metal) and the code
+	 * the shared shaders keep under that define. Without the bit the source is exactly the one without path tracing.
+	 */
+	public static final int GI = 1 << 9;
+	/** Own opaque stage only. Leave the AO read and its register cost out of the default pipeline. */
+	public static final int AO = 1 << 10;
+	/** Opaque raster only. SSGI shares the AO projection and can run with or without AO. */
+	public static final int SSGI = 1 << 11;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -156,15 +175,22 @@ public final class ShadeMsl {
 	 * then knows a seam's mark and maps the stand-in's sprite by the block (SHADE_WATER_SEAMS).
 	 */
 	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
-		return (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
-			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "")
+		boolean gi = (leanBits & GI) != 0;
+		// (2.1) labPBR screen-space reflections (pbr_ssr.metal): the opaque layers' PBR variants only (the translucent stage is
+		// register-bound by the water; its materials keep the sky and the cave fill). Never with path-traced GI: the traced
+		// scene's variant has the traced mirror instead, so the SSR switches itself off while a traced scene runs.
+		boolean pbrSsr = (leanBits & PBR_MATERIALS) != 0 && !translucent && !gi && ShadeConfig.HDR && ShadePbr.SSR;
+		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
+			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 ? "#define SHADE_AO\n" : "")
+			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 && (leanBits & SSGI) != 0 ? "#define SHADE_SSGI\n" : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
-			+ prelude() + ShadeWeather.prelude(translucent)
-			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + resource("terrain_own.metal");
+			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent)
+			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
 	}
 
 	/**
@@ -172,6 +198,9 @@ public final class ShadeMsl {
 	 * passes), so Metal's cache has none of their pipelines: the first launch after an install or an OS update, on demand.
 	 */
 	private static final Integer OWN_NONCE = Integer.getInteger("mcopt.shade.terrain.nonce");
+
+	/** In front of every source compiled for path-traced GI: turns on the shared shaders' MCOPT_GI blocks. */
+	public static final String GI_DEFINE = "#define MCOPT_GI\n";
 
 	/** shade_look.metal alone (self-contained): what the game's own fragments need for shadeLdrToHdr. */
 	public static String look() {
@@ -259,6 +288,8 @@ public final class ShadeMsl {
 
 	private static final String WEATHER_SIGNATURE = "fragment main0_out main0(main0_in in [[stage_in]]";
 	private static final String WEATHER_RESULT = "out.fragColor = calculateFinalColor(";
+	// Locations 0..3 carry vanilla fog distances, texture coordinates and colour. Block light and type are per column.
+	private static final String WEATHER_COLUMN = "\n    float2 mcoptWeatherColumn [[user(locn4), flat]];\n";
 
 	/**
 	 * minecraft:pipeline/weather (fragment): vanilla's generated rain and snow shader, with its result re-lit at the end
@@ -270,10 +301,13 @@ public final class ShadeMsl {
 		int at = generated.indexOf(WEATHER_RESULT);
 		if (!generated.contains(WEATHER_SIGNATURE) || at < 0) return generated;
 		int end = generated.indexOf(';', at) + 1;
-		boolean m3 = ShadeWeather.MODULE && !generated.contains("[[position]]");
-		String call = m3 ? "shadeWeather3(out.fragColor, mcoptFragCoord, mcoptShadeFrame, mcoptShadeLook, mcoptShadeGpu, mcoptSkyLut, mcoptSkyLutSmplr)"
+		if (end == 0) return generated;
+		boolean m3 = ShadeWeather.MODULE && !generated.contains("[[position]]") && !generated.contains("user(locn4)");
+		String call = m3 ? "shadeWeather3(out.fragColor, mcoptFragCoord, mcoptShadeFrame, mcoptShadeLook, mcoptShadeGpu, mcoptSkyLut, mcoptSkyLutSmplr, in.mcoptWeatherColumn)"
 			: "shadeWeather(out.fragColor, mcoptShadeFrame, mcoptShadeLook, mcoptShadeGpu)";
-		String patched = generated.substring(0, end) + "\n    out.fragColor = " + call + ";" + generated.substring(end);
+		String patched = generated.substring(0, end) + "\n    out.fragColor = " + call + ";"
+			+ (m3 ? "\n    if (out.fragColor.a <= 0.0) discard_fragment();" : "") + generated.substring(end);
+		if (m3) patched = patched.replaceFirst("struct main0_in\\s*\\{", "$0" + WEATHER_COLUMN);
 		patched = patched.replace(WEATHER_SIGNATURE, WEATHER_SIGNATURE
 			+ ", constant ShadeFrame& mcoptShadeFrame [[buffer(16)]], constant ShadeLook& mcoptShadeLook [[buffer(17)]], constant ShadeGpu& mcoptShadeGpu [[buffer(18)]]"
 			+ (m3 ? ", float4 mcoptFragCoord [[position]], texture2d<half> mcoptSkyLut [[texture(17)]], sampler mcoptSkyLutSmplr [[sampler(13)]]" : ""));
@@ -284,14 +318,18 @@ public final class ShadeMsl {
 	private static final String VERTEX_BODY = "main0_out out = {};";
 
 	/**
-	 * minecraft:pipeline/weather (vertex, M3 weather with mcopt.shade.rainSlant): vanilla's generated stage with the column
-	 * vertices leaned along the wind before anything uses them (weather.metal shadeRainSlant). Unchanged if the source doesn't
-	 * have the expected shape.
+	 * Minecraft 26.3 gives rain columns U endpoints 0 and 1, while snow adds a scrolling offset. Identify them here,
+	 * before interpolation, so snow keeps its own lighting and visibility even across a biome border. A live slant of
+	 * zero leaves the positions untouched. The original UV2 still feeds vanilla's lightmap.
 	 */
 	public static String weatherVertex(String generated) {
-		if (!ShadeWeather.MODULE || !ShadeWeather.SLANT || !generated.contains(VERTEX_SIGNATURE) || !generated.contains(VERTEX_BODY)
-			|| !generated.contains("in.Position")) return generated;
-		String patched = generated.replace(VERTEX_BODY, VERTEX_BODY + "\n    in.Position = shadeRainSlant(in.Position, mcoptShadeLook);")
+		if (!ShadeWeather.MODULE || !generated.contains(VERTEX_SIGNATURE) || !generated.contains(VERTEX_BODY)
+			|| !generated.contains("in.Position") || generated.contains("user(locn4)")) return generated;
+		String block = generated.contains("in.UV2") ? "saturate(float(in.UV2.x) / 240.0)" : "0.0";
+		String snow = generated.contains("in.UV0") ? "float(in.UV0.x != 0.0 && in.UV0.x != 1.0)" : "-1.0";
+		String patched = generated.replaceFirst("struct main0_out\\s*\\{", "$0" + WEATHER_COLUMN)
+			.replace(VERTEX_BODY, VERTEX_BODY + "\n    out.mcoptWeatherColumn = float2(" + block + ", " + snow + ");"
+				+ "\n    in.Position = shadeRainSlant(in.Position, mcoptShadeLook);")
 			.replace(VERTEX_SIGNATURE, VERTEX_SIGNATURE + ", constant ShadeLook& mcoptShadeLook [[buffer(17)]]");
 		return prelude() + resource("weather.metal") + "\n" + patched;
 	}
@@ -348,7 +386,7 @@ public final class ShadeMsl {
 
 	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
 	static boolean hdrTarget(int[] colorFormats) {
-		if (colorFormats.length != 1) return false;
+		if (colorFormats.length != 1 && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
 		int f = colorFormats[0] & ~LEAN_MASK;
 		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
 	}
@@ -377,24 +415,27 @@ public final class ShadeMsl {
 		@Override
 		public String fragment(String pipelineName, String msl, boolean registry, int[] colorFormats) {
 			if (handTarget(colorFormats)) {
-				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true);
+				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;
 			}
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
-			String lit = ShadeEntity.fragment(pipelineName, msl, false);
+			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats));
 			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
 		}
 
 		@Override
 		public int[] canonical(String pipelineName, int[] colorFormats) {
 			// M3.1: the lean tags only mean something to the Sodium terrain; any other pipeline keeps one HDR variant
-			if (colorFormats.length != 1 || (colorFormats[0] & LEAN_MASK) == 0) return colorFormats;
+			if (!hdrTarget(colorFormats) || (colorFormats[0] & LEAN_MASK) == 0) return colorFormats;
 			// the terrain keeps its three bits, the sky its aurora bit (M3.1 aurora lean), any other pipeline none
 			int keep = leanTerrain(pipelineName) ? LEAN_TERRAIN | (TRANSLUCENT_TERRAIN.equals(pipelineName) ? LEAN_WATER : 0)
 				: SKY.equals(pipelineName) ? LEAN_NOAURORA : 0;
 			int f = colorFormats[0] & ~LEAN_MASK | colorFormats[0] & keep << LEAN_SHIFT;
-			return f == colorFormats[0] ? colorFormats : new int[] {f};
+			if (f == colorFormats[0]) return colorFormats;
+			int[] formats = colorFormats.clone();
+			formats[0] = f;
+			return formats;
 		}
 	};
 
@@ -403,8 +444,25 @@ public final class ShadeMsl {
 	 * world frame that uses one doesn't compile it on the render thread: everything but the GUI and full-screen game passes.
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
+		int[][] sets = prewarmWorld(name);
+		if (sets == null || !ShadeExperimental.PTGI || !(ShadePathGi.running() || GiWarmUp.prewarmCapture())) return sets;
+		// The same pipeline may draw before the scene is ready, during capture, and after a live
+		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
+		// (GiWarmUp.prewarmCapture: also at the start-up reload when path tracing is switched on, so that the first traced
+		// frames do not build these on the render thread: with Metal's cache cold 0.2 to 0.8 s each, 6 to 19 of them.)
+		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);
+		for (int[] formats : sets) {
+			expanded.add(formats);
+			if (hdrTarget(formats)) expanded.add(ShadePixelGi.formats(formats[0]));
+		}
+		return expanded.toArray(int[][]::new);
+	}
+
+	private static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarmWorld(String name) {
 		if (!ShadeConfig.HDR) return null;
 		String n = name.toLowerCase(java.util.Locale.ROOT);
+		// Only the final DH copy/composite can target the HDR world. Terrain and intermediate passes stay RGBA8.
+		if (n.equals("distanthorizons:copy") || n.equals("distanthorizons:composite")) return new int[][] {{ShadeConfig.HDR_FORMAT}};
 		if (n.contains("gui") || n.contains("panorama") || n.contains("lightmap") || n.contains("blit") || n.contains("blur") || n.contains("oit_")
 			|| n.contains("animate_sprite") || n.contains("crosshair") || n.contains("distanthorizons") || n.contains("post/")) return null;
 		// M3: the lit hand's tagged variants too (the "Item in hand" pass: arm, held items and their glint), so its first frame
@@ -455,7 +513,7 @@ public final class ShadeMsl {
 			List.of("DynamicTransforms", "Projection", "Sampler0")));
 		MetalShaderRegistry.register(SUNRISE, new MetalShaderRegistry.Variant(generated -> sunriseVertex, null, matrices));
 		for (String name : CLOUDS) MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(null, generated -> cloudFragment, List.of("CloudInfo")));
-		MetalShaderRegistry.register(WEATHER, new MetalShaderRegistry.Variant(ShadeWeather.MODULE && ShadeWeather.SLANT ? ShadeMsl::weatherVertex : null,
+		MetalShaderRegistry.register(WEATHER, new MetalShaderRegistry.Variant(ShadeWeather.MODULE ? ShadeMsl::weatherVertex : null,
 			ShadeMsl::weather, List.of()));
 		if (ShadeWeather.MODULE && ShadeWeather.LIGHTNING) MetalShaderRegistry.register(LIGHTNING, new MetalShaderRegistry.Variant(null, ShadeMsl::lightning, List.of()));
 		MetalShaderRegistry.register(STARS, new MetalShaderRegistry.Variant(generated -> starsVertex, null, matrices));

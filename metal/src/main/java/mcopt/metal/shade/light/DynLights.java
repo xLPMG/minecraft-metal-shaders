@@ -46,6 +46,7 @@ import net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball;
 import net.minecraft.world.entity.projectile.hurtingprojectile.SmallFireball;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -83,8 +84,11 @@ public final class DynLights {
 	static final double CUT = 2.0;
 	/** The irradiance volume (dynlight.metal SHADE_DL_IRR_*): blocks around the camera, one voxel each. */
 	static final int IRR_X = 96, IRR_Y = 64, IRR_Z = 96;
-	/** ShadeDynLights (dynlight.metal): header 64 + lights 64 x 64 (FT2.9: + shape) + cells 3072 x 8. */
-	static final int LIGHT_BYTES = 64, LIGHTS_OFFSET = 64, CELLS_OFFSET = LIGHTS_OFFSET + MAX * LIGHT_BYTES, BYTES = CELLS_OFFSET + GRID_X * GRID_Y * GRID_Z * 8;
+	/** ShadeDynLights in dynlight.metal. The grid and light records retain their original offsets. */
+	static final int LIGHT_BYTES = 64, LIGHTS_OFFSET = 64, CELLS_OFFSET = LIGHTS_OFFSET + MAX * LIGHT_BYTES;
+	static final int POWER_CHANGE_OFFSET = CELLS_OFFSET + GRID_X * GRID_Y * GRID_Z * 8;
+	/** (experimental path-traced GI: + powerChange per light, dynlight.metal under MCOPT_GI) */
+	static final int BYTES = POWER_CHANGE_OFFSET + (mcopt.metal.shade.ShadeExperimental.PTGI ? MAX * Float.BYTES : 0);
 	/**
 	 * Ring slots of the light buffer and of the occupancy copies: more than the frames that can be in flight
 	 * (-Dmcopt.metal.inFlight, 2 by default) plus the one being written; mcdynlight.m holds at most 8.
@@ -93,6 +97,8 @@ public final class DynLights {
 	private static final int VIS_PARAMS = 16 + 64 * 32;
 	/** Fade time constants (s): quick to light up, a little slower to go out. */
 	private static final float TAU_IN = 0.06f, TAU_OUT = 0.18f;
+	/** Pink-magenta against the End's lavender fill, relative to the warm block light like DynLightTable.CRYSTAL. */
+	private static final float[] END_CRYSTAL = {0.83f, 0.85f, 7.35f};
 
 	private static long state;
 	private static boolean failed, fallback;
@@ -132,6 +138,13 @@ public final class DynLights {
 		boolean omni;
 		boolean fire, seen, hand, selected;
 		float cur, target, seed, score;
+		double giX, giY, giZ;
+		float giRed, giGreen, giBlue, giPowerChange;
+		int giFrame;
+		/** (experimental path-traced GI, mcopt.shade.ptgi.test.entityLights) GI_STEADY, GI_MOBILE or GI_EVENT, and whether its direct light
+		 * bypasses the filter's history this frame and did last frame. */
+		int giTiming = GI_STEADY;
+		boolean giSeparate, giSeparateBefore;
 		int slab = -1, volGen;
 		boolean wantVolume;
 		/** (FT2.11) its slab holds the flood fill's detour (shade_dl_flood) rather than rays' 0/1: ShadeDynLight.shape.z. */
@@ -146,6 +159,79 @@ public final class DynLights {
 	}
 
 	private DynLights() {
+	}
+
+	/** Whether the render thread's current spatial grid contains a dynamic source. */
+	public static boolean hasGiSources() {
+		return state != 0 && ring[slot] != null && ring[slot].getInt(0) > 0;
+	}
+
+	/** 0 for an empty frame, 1 for other lights, 2 when the selected lights include the local player (or, under
+	 * GiEntityLights, a light whose direct light is kept apart from the filter's history). */
+	public static int giSourceMode() {
+		if (!hasGiSources()) return 0;
+		for (int i = 0; i < lastCount; i++) if (ACTIVE.get(i).omni || ACTIVE.get(i).giSeparate) return 2;
+		return 1;
+	}
+
+	/** World-space change since this source last contributed. The spare shape component
+	 * carries temporal reactivity without assigning unstable IDs to sorted GPU lights. */
+	private static float giReactivity(Src s, float red, float green, float blue) {
+		double dx = s.x - s.giX, dy = s.y - s.giY, dz = s.z - s.giZ;
+		float energy = Math.max(Math.abs(red - s.giRed), Math.max(Math.abs(green - s.giGreen), Math.abs(blue - s.giBlue)));
+		s.giPowerChange = s.giFrame != frame - 1 ? 1f : Math.min(1f, energy * 2f);
+		float reactive = Math.min(1f, (float) Math.sqrt(dx*dx + dy*dy + dz*dz) * 3f + s.giPowerChange);
+		s.giX = s.x; s.giY = s.y; s.giZ = s.z;
+		s.giRed = red; s.giGreen = green; s.giBlue = blue; s.giFrame = frame;
+		return reactive;
+	}
+
+	/** (GiEntityLights) this frame takes its entity lights from GiEntityLights' table and tags them. */
+	private static boolean giEntities;
+	/**
+	 * (GiEntityLights) a light's timing. Steady: as always. Mobile: its direct light bypasses the compute filter's history.
+	 * Event: that too, reaching first surfaces only, and with no fade (it follows its own lifetime).
+	 */
+	static final int GI_STEADY = 0, GI_MOBILE = 1, GI_EVENT = 2;
+	/**
+	 * (GiEntityLights) lights a frame whose direct light bypasses the history: events first, then mobile lights by score.
+	 * Each costs one shadow ray at every traced receiver it reaches; the rest are sampled as before.
+	 */
+	static final int GI_SEPARATE = 4;
+
+	/**
+	 * (GiEntityLights) shape.w of a light: its reactivity, or for a light whose direct light bypasses the filter's history,
+	 * -1 - reactivity (mobile) or -4 (an event); ptgi_emitters.metal decodes it under function constant 47. A light that
+	 * moves between the two has its history restarted where it reaches, once (the history held its direct light or not).
+	 */
+	private static float giTag(Src s, float reactivity) {
+		if (s.giSeparate != s.giSeparateBefore) s.giPowerChange = 1f;
+		s.giSeparateBefore = s.giSeparate;
+		if (!s.giSeparate) return reactivity;
+		return s.giTiming == GI_EVENT ? -4f : -1f - reactivity;
+	}
+
+	/** (GiEntityLights) an entity's light from the table: tint rgb x the source's intensity x scale. */
+	static void giSource(Entity e, int kind, double x, double y, double z, GiEntityLights.Source d, float level, float r, float g, float b, boolean fire,
+		float scale) {
+		Src s = source(key(e, kind));
+		set(s, x, y, z, level, new float[] {r, g, b}, d.intensity() * scale, fire);
+		s.core = d.core();
+		s.giTiming = d.timing();
+	}
+
+	/** (GiEntityLights) an explosion or firework burst, strength its envelope now. */
+	static void giEvent(long key, double x, double y, double z, GiEntityLights.Source d, float level, float[] tint, float strength) {
+		Src s = source(key);
+		set(s, x, y, z, level, tint, d.intensity() * strength, d.fire());
+		s.core = d.core();
+		s.giTiming = GI_EVENT;
+	}
+
+	/** (GiEntityLights) the timing of a light DynLights itself set this frame (the held items of mobs and other players). */
+	static void giTiming(Entity e, int kind, int timing) {
+		Src s = SOURCES.get(key(e, kind));
+		if (s != null && s.seen) s.giTiming = timing;
 	}
 
 	/** Binds this frame's lights and the visibility volumes (ShadeBindings.bind / rebind). */
@@ -203,7 +289,7 @@ public final class DynLights {
 	 * This frame's lights: gather, fade, pick, pack into the next ring slot (bound from now on), refresh the occupancy and
 	 * encode the visibility volumes (enc's frame command buffer, before the world passes).
 	 */
-	public static void frame(long ctx, long enc, CameraRenderState camera, ClientLevel level, float partial) {
+	public static void frame(long ctx, long enc, CameraRenderState camera, ClientLevel level, float partial, boolean cave) {
 		if (!init(ctx)) return;
 		long t0 = System.nanoTime();
 		float dt = lastNanos == 0 ? 0f : Math.min((t0 - lastNanos) / 1e9f, 0.25f);
@@ -216,6 +302,8 @@ public final class DynLights {
 		slot = (slot + 1) % RING;
 		DynLightNative.slot(state, slot);
 		ByteBuffer b = ring[slot];
+		boolean trackGi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.traceMovingLights();
+		giEntities = trackGi && GiEntityLights.on();
 
 		for (Src s : SOURCES.values()) s.seen = false;
 		if (level != null) gather(level, camera, partial);
@@ -226,6 +314,8 @@ public final class DynLights {
 			Src s = it.next();
 			s.target = s.seen ? 1f : 0f;
 			s.cur += (s.target - s.cur) * (s.target > s.cur ? kin : kout);
+			// (GiEntityLights) an event follows its own lifetime: on at once, gone on the frame it ends
+			if (mcopt.metal.shade.ShadeExperimental.PTGI && s.giTiming == GI_EVENT) s.cur = s.target;
 			if (!s.seen && s.cur < 0.01f) {
 				freeSlab(s);
 				it.remove();
@@ -233,7 +323,7 @@ public final class DynLights {
 			}
 			double dx = s.x - camX, dy = s.y - camY, dz = s.z - camZ;
 			s.score = (s.seen ? 1f : s.cur) * s.reach / (1f + (float) (dx * dx + dy * dy + dz * dz) / 256f) * (s.selected ? 1.15f : 1f)
-				* (s.slab >= 0 ? 1.15f : 1f) + (s.hand ? 1000f : 0f);
+				* (s.slab >= 0 ? 1.15f : 1f) + (s.hand ? 1000f : 0f) + (s.giTiming == GI_EVENT ? 500f : 0f);
 			s.wantVolume = false;
 			ACTIVE.add(s);
 		}
@@ -245,6 +335,13 @@ public final class DynLights {
 			Src s = ACTIVE.get(i);
 			s.selected = i < count;
 			if (!s.selected) s.cur = 0f;
+		}
+		// (GiEntityLights) the strongest events and mobile lights keep their direct light apart from the filter's history
+		int separate = 0;
+		for (int i = 0; i < ACTIVE.size(); i++) {
+			Src s = ACTIVE.get(i);
+			s.giSeparate = giEntities && i < count && !s.omni && s.giTiming != GI_STEADY && separate < GI_SEPARATE;
+			if (s.giSeparate) separate++;
 		}
 
 		boolean playerShadows = Boolean.parseBoolean(System.getProperty("mcopt.shade.dynLights.playerShadows", "false").trim());
@@ -326,7 +423,10 @@ public final class DynLights {
 				float flick = s.fire && flickers ? flicker(s.seed) : 1f;
 				float k = s.cur * flick;
 				int at = LIGHTS_OFFSET + i * LIGHT_BYTES;
-				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, 0f);
+				// Keep the bounded flame oscillation in the emitted radiance. Only a change in
+				// the underlying source or its position should shorten all indirect-light history.
+				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giTag(s, giReactivity(s, s.r * s.cur, s.g * s.cur, s.b * s.cur)) : 0f);
+				if (mcopt.metal.shade.ShadeExperimental.PTGI) b.putFloat(POWER_CHANGE_OFFSET + i * Float.BYTES, trackGi ? s.giPowerChange : 0f);
 				float rx = (float) (s.x - camX), ry = (float) (s.y - camY), rz = (float) (s.z - camZ);
 				b.putFloat(at, rx).putFloat(at + 4, ry).putFloat(at + 8, rz).putFloat(at + 12, s.reach);
 				b.putFloat(at + 16, s.r * k).putFloat(at + 20, s.g * k).putFloat(at + 24, s.b * k).putFloat(at + 28, s.spec);
@@ -385,7 +485,7 @@ public final class DynLights {
 			irrVoxels = 0;
 		}
 		cpuNanos = System.nanoTime() - t0;
-		ColorLights.frame(enc, level, camX, camY, camZ); // (1.2.8) the coloured light volume, same command buffer, before the world
+		ColorLights.frame(enc, level, camX, camY, camZ, cave); // (1.2.8) the coloured light volume, same command buffer, before the world
 		if (DynLightConfig.LOG && t0 - lastLog > 2_000_000_000L) {
 			lastLog = t0;
 			System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: dynamic lights %d (of %d sources), %d volumes (%d computed), %d irradiance voxels, cpu %.3f ms (occupancy %.3f ms, %d sections filled, %d waiting)",
@@ -445,6 +545,7 @@ public final class DynLights {
 		s.spec = 1f;
 		s.core = 0.75f;
 		s.omni = false;
+		s.giTiming = GI_STEADY;
 	}
 
 	private static void set(Src s, double x, double y, double z, DynLightTable.Def d, float scale) {
@@ -459,9 +560,10 @@ public final class DynLights {
 		s.spec = 1f;
 		s.core = 0.75f;
 		s.omni = false;
+		s.giTiming = GI_STEADY;
 	}
 
-	private static final int KIND_MAIN = 0, KIND_OFF = 1, KIND_BODY = 2, KIND_FIRE = 3;
+	static final int KIND_MAIN = 0, KIND_OFF = 1, KIND_BODY = 2, KIND_FIRE = 3;
 
 	private static long key(Entity e, int kind) {
 		return (long) e.getId() << 3 | kind;
@@ -478,12 +580,24 @@ public final class DynLights {
 		if (!DynLightConfig.others()) return;
 		for (Entity e : level.entitiesForRendering()) {
 			if (e == player && (firstPerson || player.isSpectator())) {
-				if (e.displayFireAnimation()) fire(e, partial); // burning: the player's own fire lights the scene too
+				if (e.displayFireAnimation()) { // burning: the player's own fire lights the scene too
+					if (mcopt.metal.shade.ShadeExperimental.PTGI && giEntities) GiEntityLights.burning(e, partial);
+					else fire(e, partial);
+				}
 				continue;
 			}
 			Vec3 p = e.getPosition(partial);
 			double dx = p.x - camX, dy = p.y - camY, dz = p.z - camZ;
 			if (dx * dx + dz * dz > range2 || Math.abs(dy) > 40) continue;
+			// (experimental path-traced GI, mcopt.shade.ptgi.test.entityLights) the same entities from GiEntityLights' table
+			if (mcopt.metal.shade.ShadeExperimental.PTGI && giEntities) {
+				if (e instanceof LivingEntity living) {
+					if (e == player) hands(player, partial, null);
+					else if (!living.isInvisible() || living.isOnFire()) heldBy(living, partial);
+				}
+				GiEntityLights.entity(e, p, partial);
+				continue;
+			}
 			if (e instanceof ItemEntity item) {
 				DynLightTable.Def d = DynLightTable.of(item.getItem());
 				if (d.level() > 0) set(source(key(e, KIND_BODY)), p.x, p.y + 0.3, p.z, d, 1f);
@@ -498,7 +612,9 @@ public final class DynLights {
 				} else if (e instanceof MagmaCube cube) {
 					set(source(key(e, KIND_BODY)), p.x, p.y + e.getBbHeight() * 0.5, p.z, Math.min(6 + 2 * cube.getSize(), 13), DynLightTable.MAGMA, 0.9f, false);
 				} else if (e instanceof GlowSquid squid && squid.getDarkTicksRemaining() <= 0) {
-					set(source(key(e, KIND_BODY)), p.x, p.y + e.getBbHeight() * 0.5, p.z, 7, DynLightTable.SQUID, 0.7f, false);
+					// (mcopt.shade.glowSquid) the light it casts breathes with its body (1 with the look off)
+					set(source(key(e, KIND_BODY)), p.x, p.y + e.getBbHeight() * 0.5, p.z, 7, DynLightTable.SQUID,
+						0.7f * mcopt.metal.shade.ShadeSelfLit.squidCast(e.getId()), false);
 				}
 			} else if (e instanceof SpectralArrow) {
 				set(source(key(e, KIND_BODY)), p.x, p.y, p.z, 8, DynLightTable.SPECTRAL, 0.8f, false);
@@ -518,7 +634,8 @@ public final class DynLights {
 			} else if (e instanceof LightningBolt) {
 				set(source(key(e, KIND_BODY)), p.x, p.y + 4, p.z, 15, DynLightTable.LIGHTNING, 3f, false);
 			} else if (e instanceof EndCrystal) {
-				set(source(key(e, KIND_BODY)), p.x, p.y + 1, p.z, 10, DynLightTable.CRYSTAL, 0.9f, false);
+				boolean end = level.dimension() == Level.END;
+				set(source(key(e, KIND_BODY)), p.x, p.y + 1, p.z, 10, end ? END_CRYSTAL : DynLightTable.CRYSTAL, end ? 1.05f : 0.9f, false);
 			} else if (e instanceof AbstractMinecart cart) {
 				int emission = cart.getDisplayBlockState().getLightEmission();
 				if (emission > 0) set(source(key(e, KIND_BODY)), p.x, p.y + 0.5, p.z, emission, DynLightTable.FIRE, 1f, true);
@@ -526,6 +643,7 @@ public final class DynLights {
 			// anything burning (mobs, players, arrows on fire, minecarts in lava...): fire light at its centre
 			if (e.displayFireAnimation() && !(e instanceof Blaze)) fire(e, partial);
 		}
+		if (mcopt.metal.shade.ShadeExperimental.PTGI && giEntities) GiEntityLights.events(camX, camY, camZ, range);
 	}
 
 	private static void fire(Entity e, float partial) {

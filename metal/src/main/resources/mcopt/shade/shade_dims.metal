@@ -10,8 +10,8 @@
 // ShadeMsl.prelude(). Everything here is original. CPU side: mcopt.metal.shade.dims.ShadeDims.
 //
 // DATA. Outside the overworld (sunPath.z bit SHADE_FLAG_DIMS_LIT set) ShadeFrame carries the dimension instead of the sun:
-//   sunColor / lightDirWorld   Nether: 0 / up; End: the violet key light ("a dead star", fixed direction, casts shadows)
-//   ambientSky/Ground/Toward/Away   the dimension ambient (Nether: biome palette over a warm neutral; End: violet)
+//   sunColor / lightDirWorld   Nether: 0 / up; End: the eclipsed key light (fixed direction, casts shadows)
+//   ambientSky/Ground/Toward/Away   the dimension ambient (Nether: biome palette over a warm neutral; End: lavender)
 //   horizon[i] (M1's deprecated horizon table, unused there) = the palette, pre-exposure radiance:
 //     SHADE_DP_FOG 0  fog in-scatter (both)          SHADE_DP_LAVA 1  lava up-light at the lava sea (Nether)
 //     SHADE_DP_ACCENT 2 Nether biome accent | End sky zenith   3 End sky horizon   4 End beams   5 End filaments
@@ -92,8 +92,15 @@ static inline float shadeDimsNoise(texture2d<half> mw, float2 p) {
 // p: camera-relative position. The terrain shader calls shadeLit2 once for every dimension (sky light and shadow 0 here)
 // and adds this term, so shadeLit2 is inlined once (code size / registers of the overworld path unchanged).
 static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, bool foliage, float3 p, constant ShadeFrame &f,
+#ifdef MCOPT_GI
+                                constant ShadeLook &L, thread float3 *replaced = nullptr) {
+#else
                                 constant ShadeLook &L) {
+#endif
 	float3 nn = float3(n);
+#ifdef MCOPT_GI
+	float face = 1.0 - 0.06 * abs(nn.x) * (1.0 - abs(nn.y));
+#endif
 	float3 side = 0.5 * (f.ambientToward.rgb + f.ambientAway.rgb);
 	float3 light = nn.y >= 0.0 ? mix(side, f.ambientSky.rgb, nn.y) : mix(side, f.ambientGround.rgb, -nn.y);
 	if (foliage || thin) light *= 1.15;
@@ -104,22 +111,41 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 		float h = exp(-max(yAbs - L.dimTint.y, 0.0) / 30.0);
 		float t = f.time.y;
 		float flick = 0.88 + 0.12 * sin(t * 1.3 + (f.cameraBlock.x + p.x) * 0.07) * sin(t * 0.7 + (f.cameraBlock.z + p.z) * 0.05);
+#ifdef MCOPT_GI
+		float3 lava = f.horizon[SHADE_DP_LAVA].rgb * (up * h * flick);
+		// giControl.z 2: the traced Nether ambient of mcopt.shade.ptgi.test.dimensions (GiDimensions) replaces this one.
+		if (replaced != nullptr && L.giControl.z > 1.5) *replaced += float3(albedo) * light * face;
+		light += lava;
+		if (replaced != nullptr) *replaced += float3(albedo) * lava * face;
+#else
 		light += f.horizon[SHADE_DP_LAVA].rgb * (up * h * flick);
+#endif
 	} else {
+#ifdef MCOPT_GI
+		if (replaced != nullptr) *replaced += float3(albedo) * light * face;
+#endif
 		float3 Ld = f.lightDirWorld.xyz;
 		float nl = dot(nn, Ld);
 		float ndl = thin ? 0.3 + 0.5 * abs(nl) : foliage ? 0.25 + 0.75 * saturate(nl) + 0.5 * saturate(-nl) : (nl > 0.0 ? (nl + 0.08) / 1.08 : 0.0);
 		light += f.sunColor.rgb * (ndl * float(shadow));
 		if (L.flash.w > 0.0) light += float3(0.55, 0.75, 1.0) * (L.flash.w * 1.4 * saturate(dot(nn, L.flash.xyz) * 0.6 + 0.4));
 	}
+#ifndef MCOPT_GI
 	float face = 1.0 - 0.06 * abs(nn.x) * (1.0 - abs(nn.y));
+#endif
 	return float3(albedo) * light * face;
 }
 
 // The whole Nether/End lighting of a surface (for callers that don't share a shadeLit2 call with the overworld path).
 static float3 shadeLitDims(half3 albedo, half3 n, half block, half shadow, bool thin, bool foliage, float3 p, constant ShadeFrame &f,
+#ifdef MCOPT_GI
+                           constant ShadeLook &L, thread float3 *replaced = nullptr, bool traceBlock = false) {
+	return shadeLit2(albedo,n,half(0),block,half(0),thin,foliage,f,L,1.0,p,0.0h,false,0.0h,replaced,traceBlock)
+	     + shadeLitDimsExtra(albedo,n,shadow,thin,foliage,p,f,L,(f.flags.x == SHADE_DIM_END || traceBlock) ? replaced : nullptr);
+#else
                            constant ShadeLook &L) {
 	return shadeLit2(albedo, n, half(0.0), block, half(0.0), thin, foliage, f, L, 1.0, p) + shadeLitDimsExtra(albedo, n, shadow, thin, foliage, p, f, L);
+#endif
 }
 
 // Stars for the End (no atmosphere: no twinkle, no extinction): the overworld's cube-map cells (shadeStars), but only the
@@ -144,14 +170,45 @@ static float3 shadeEndStars(float3 s, float sigmaCells) {
 }
 
 // ---- the End sky (E25) ---------------------------------------------------------------------------------------------------------
+// Shared with the water's off-screen sky. The void below the islands is darker.
+static inline float3 shadeEndGradient(float y, constant ShadeFrame &f) {
+	float h = saturate(1.0 - abs(y));
+	float3 sky = mix(f.horizon[2].rgb, f.horizon[3].rgb, h * h * h);
+	return sky * (y < 0.0 ? mix(1.0, 0.3, saturate(-y * 1.6)) : 1.0);
+}
+
+// A dark disc in front of the key light. Chord lengths 2 sin(angle / 2) avoid acos at the limb.
+// The water's fallback keeps a soft ring and a smooth corona, without evaluating the nebula.
+static inline float3 shadeEndEclipse(float3 sky, float3 dir, constant ShadeFrame &f, float pixelAngle, bool detailed,
+                                    float w = 0.5, float nb = 0.5) {
+	float3 light = f.lightDirWorld.xyz;
+	if (dot(dir, light) <= 0.98480775) return sky; // cos(10 degrees)
+	const float disc = 0.07851963, limb = 0.08375131, extent = 0.17431149; // 4.5, 4.8, 10 degrees
+	float3 offset = dir - light;
+	float d = length(offset);
+	float aa = max(0.65 * pixelAngle, 1e-5);
+	float visible = smoothstep(disc - aa, disc + aa, d);
+	float rim = visible - smoothstep(limb - aa, limb + aa, d);
+	float tail = saturate((extent - d) / (extent - disc));
+	float plume = 1.0;
+	if (detailed) {
+		// A longer, torn fan on one side. Reuse the sky's two slowly drifting noise samples.
+		float flank = saturate(0.5 + 5.0 * offset.x - 2.0 * offset.z);
+		plume = (0.55 + 0.90 * flank) * (0.45 + 0.75 * w + 0.65 * nb);
+	}
+	float3 violet = f.horizon[4].rgb;
+	float3 silver = mix(float3(violet.b), f.horizon[5].rgb, 0.15);
+	sky = mix(f.horizon[2].rgb * 0.06, sky, visible);
+	return sky + silver * (1.6 * rim) + violet * (0.42 * visible * tail * tail * plume);
+}
+
 // Deep indigo gradient, a slowly turning nebula (two hues, domain-warped noise in an equirectangular map: the longitude
 // multipliers are whole numbers so it wraps), sharp stars, and luminous curtains ("beams") rising from the void around the
 // island, brightening with the End flash. Pre-exposure radiance.
 static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, float pixelAngle) {
 	float y = clamp(dir.y, -1.0, 1.0);
 	float e = asin(y);
-	float3 sky = mix(f.horizon[2].rgb, f.horizon[3].rgb, pow(saturate(1.0 - abs(y)), 3.0));
-	sky *= y < 0.0 ? mix(1.0, 0.3, saturate(-y * 1.6)) : 1.0; // the void below is darker
+	float3 sky = shadeEndGradient(y, f);
 	float t = L.clock2.x; // the sky's slow real-time clock (smooth; FT2.8: no jump at the water clock's 4096-s wrap)
 	float lon = atan2(dir.z, dir.x) * 0.15915494 + 0.5; // 0..1
 	float lat = e * 0.31830989 + 0.5;
@@ -175,7 +232,7 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 	float r1 = shadeDimsNoise(mw, float2(az * 64.0, t * 0.02));
 	float r2 = shadeDimsNoise(mw, float2(az * 160.0, t * 0.035 + 3.0));
 	// sparse: groups of beams where a slow azimuth noise is high (not a wall of stripes all around), low over the horizon
-	float groups = smoothstep(0.5, 0.75, shadeDimsNoise(mw, float2(az * 12.0, t * 0.006 + 7.0)));
+	float groups = smoothstep(0.5, 0.75, shadeDimsNoise(mw, float2(az * 16.0, t * 0.006 + 7.0)));
 	float beam = pow(saturate(1.0 - abs(2.0 * r1 - 1.0)), 12.0) * groups;
 	float fil = pow(saturate(1.0 - abs(2.0 * r2 - 1.0)), 24.0) * groups;
 	float rise = smoothstep(-0.3, -0.04, e) * exp(-max(e + 0.04, 0.0) / (0.05 + 0.07 * r1)) * (1.0 - smoothstep(0.04, 0.25, e));
@@ -186,7 +243,7 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 		float c = saturate(dot(dir, L.flash.xyz));
 		sky += float3(0.55, 0.7, 1.0) * (flash * (pow(c, 96.0) * 14.0 + pow(c, 6.0) * 0.5)) * length(f.horizon[4].rgb);
 	}
-	return sky;
+	return shadeEndEclipse(sky, dir, f, pixelAngle, true, w, nb);
 }
 
 // ---- aurora (E04) -----------------------------------------------------------------------------------------------------------
@@ -303,6 +360,10 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 		float ym = yc + wp.y * 0.5;
 		float g = exp(-max(ym - L.dimTint.y, 0.0) / 30.0);
 		Sc = S * (0.8 + 0.4 * n) + lava * (0.065 * g); // less lava glow in the haze: less of an orange wash over the lava sea
+	} else {
+		// Cool light around island height. Only the scattered colour changes, so both depth layers keep the same T.
+		float layer = smoothstep(0.0, 35.0, mid.y) * (1.0 - smoothstep(70.0, 100.0, mid.y));
+		Sc += float3(0.10, 0.30, 0.52) * (S.g * layer * (0.7 + 0.6 * n));
 	}
 	float3 o = c * T + Sc * ex * (1.0 - T);
 	if (border && L.dimTint.z > 0.0) {

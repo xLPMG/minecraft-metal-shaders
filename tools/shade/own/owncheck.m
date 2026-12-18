@@ -6,7 +6,8 @@
 // SHADE_OWN_HDR, function constant 40, when "shade" is given and the colour target is HDR), against RGBA16Float, RG11B10Float
 // and BGRA8Unorm colour + Depth32Float. Each FRAG.metal (ShadeMsl.ownFragmentSource; a name with "_t_" = the translucent
 // layer's) is compiled as its own library and its shade_own_fs linked with own_vs as mcown.m does (opaque: solid and cutout
-// kinds; translucent: the translucent ones) against the HDR targets. Prints OK or the errors.
+// kinds; translucent: the translucent ones, and with the water module the same kinds' depth pre-pass, kind bit 10: its
+// shade_own_wpre_fs, no colour written) against the HDR targets. Prints OK or the errors.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -25,6 +26,7 @@ static id<MTLFunction> fnc(NSString *name, MTLFunctionConstantValues *cv) { retu
 
 // (1.2.7) the shaded library's pipelines: every opaque kind's own_vs has F_SWAY (the cutout ones wave), as mcown.m ownSwayKind
 static int gShade;
+static bool gFlow;
 
 // ownStage's constants for kind (vertex 1: own_vs, 0: the fragment stage)
 static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) {
@@ -49,6 +51,7 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 	[cv setConstantValue:&fogvertT type:MTLDataTypeBool atIndex:20];
 	if (group) [cv setConstantValue:&group type:MTLDataTypeBool atIndex:25];
 	if (vertex == 1 && gShade && frag != 3) { bool t = true; [cv setConstantValue:&t type:MTLDataTypeBool atIndex:26]; }
+	if (vertex == 1 && translucent && gFlow) [cv setConstantValue:&gFlow type:MTLDataTypeBool atIndex:27];
 	if (vertex) {
 		bool cmp = true, fatv = false, clipv = false, tr = translucent != 0;
 		[cv setConstantValue:&cmp type:MTLDataTypeBool atIndex:1];
@@ -68,17 +71,28 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 	return cv;
 }
 
-static void pso(int kind, MTLPixelFormat color, int shade) {
+static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool waterGi) {
 	int frag = kind & 15;
+	bool wpre = (kind >> 10) & 1;  // (mcown.m OWN_K_WPRE: the water's depth pre-pass)
+	NSString *shadeName = wpre ? @"shade_own_wpre_fs" : @"shade_own_fs";
 	gShade = shade;
 	int hdr = shade && (color == MTLPixelFormatRGBA16Float || color == MTLPixelFormatRG11B10Float);
 	NSString *fname = frag == 6 ? @"own_fs_alpha" : frag == 2 ? @"own_fs_flat" : @"own_fs";
 	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
 	pd.vertexFunction = fnc(@"own_vs", stageConstants(kind, 1, 0));
-	pd.fragmentFunction = fragLib ? fncIn(fragLib, @"shade_own_fs", stageConstants(kind, 0, hdr)) : fnc(fname, stageConstants(kind, 0, hdr));
+	MTLFunctionConstantValues *fragmentConstants = stageConstants(kind, 0, hdr);
+	if (capture) [fragmentConstants setConstantValue:&capture type:MTLDataTypeBool atIndex:42];
+	if (waterGi) [fragmentConstants setConstantValue:&waterGi type:MTLDataTypeBool atIndex:43];
+	pd.fragmentFunction = fragLib ? fncIn(fragLib, shadeName, fragmentConstants) : fnc(fname, fragmentConstants);
 	if (!pd.vertexFunction || !pd.fragmentFunction) return;
 	pd.colorAttachments[0].pixelFormat = color;
-	pd.colorAttachments[0].writeMask = frag == 6 ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
+	if (capture) {
+		pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+		pd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
+		pd.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
+	}
+	pd.colorAttachments[0].writeMask = frag == 6 || wpre ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
+	if (wpre) for (int c = 1; c < (capture ? 4 : 1); c++) pd.colorAttachments[c].writeMask = MTLColorWriteMaskNone;
 	if (frag == 3) {
 		pd.colorAttachments[0].blendingEnabled = YES;
 		pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -91,11 +105,17 @@ static void pso(int kind, MTLPixelFormat color, int shade) {
 	NSError *e = nil;
 	MTLAutoreleasedRenderPipelineReflection refl = nil;
 	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd options:MTLPipelineOptionBindingInfo reflection:&refl error:&e];
-	if (!p) { printf("FAIL pso kind 0x%x format %d hdr %d: %s\n", kind, (int) color, hdr, e.localizedDescription.UTF8String); fails++; return; }
+	if (!p) { printf("FAIL pso kind 0x%x format %d hdr %d capture %d: %s\n", kind, (int) color, hdr, capture, e.localizedDescription.UTF8String); fails++; return; }
 	// fragment bindings: report the buffer / texture slots the stage reads (they must be the shade layout with "shade")
 	NSMutableString *b = [NSMutableString string];
 	for (id<MTLBinding> x in refl.fragmentBindings) if (x.used) [b appendFormat:@" %@:%d", x.type == MTLBindingTypeBuffer ? @"b" : x.type == MTLBindingTypeTexture ? @"t" : x.type == MTLBindingTypeSampler ? @"s" : @"?", (int) [(id) x index]];
-	printf("OK   pso kind 0x%08x format %3d hdr %d %s fragment%s\n", kind, (int) color, hdr, fragLib ? "shade_own_fs" : "own", b.UTF8String);
+	for (id<MTLBinding> x in refl.fragmentBindings) {
+		if (x.used && x.type == MTLBindingTypeTexture && [(id)x index] == 32 && !waterGi) {
+			printf("FAIL ordinary terrain requires the GI water texture (kind 0x%x)\n", kind);
+			fails++;
+		}
+	}
+	printf("OK   pso kind 0x%08x format %3d hdr %d capture %d %s fragment%s\n", kind, (int) color, hdr, capture, fragLib ? shadeName.UTF8String : "own", b.UTF8String);
 }
 
 int main(int argc, const char **argv) {
@@ -107,6 +127,7 @@ int main(int argc, const char **argv) {
 		MTLCompileOptions *o = [MTLCompileOptions new];
 		o.languageVersion = MTLLanguageVersion3_0;
 		o.mathMode = MTLMathModeFast;
+		o.preserveInvariance = shade != 0;
 		NSError *e = nil;
 		NSDate *t0 = [NSDate date];
 		lib = [dev newLibraryWithSource:src options:o error:&e];
@@ -179,7 +200,7 @@ int main(int argc, const char **argv) {
 		MTLPixelFormat formats[] = {MTLPixelFormatRGBA16Float, MTLPixelFormatRG11B10Float, MTLPixelFormatBGRA8Unorm};
 		t0 = [NSDate date];
 		for (int k = 0; k < (int) (sizeof kinds / sizeof kinds[0]); k++)
-			for (int f = 0; f < 3; f++) pso(kinds[k], formats[f], shade);
+			for (int f = 0; f < 3; f++) pso(kinds[k], formats[f], shade, false, false);
 		printf("%s  %d failures (pipelines %.0f ms)\n", fails ? "FAIL" : "OK  ", fails, -[t0 timeIntervalSinceNow] * 1000);
 		// the shaded fragment stage's libraries, linked with own_vs
 		int oKinds[] = {0, 1, 1 << 18, 1 | 1 << 18, (1 << 18) | (1 << 19), 1 | (1 << 18) | (1 << 19), (1 << 18) | (1 << 25), (1 << 18) | (1 << 11), (1 << 18) | (1 << 12)};
@@ -192,11 +213,23 @@ int main(int argc, const char **argv) {
 			if (!fragLib) { printf("FAIL compile %s\n%s\n", argv[a], e.localizedDescription.UTF8String); fails++; continue; }
 			double fms = -[t1 timeIntervalSinceNow] * 1000;
 			bool translucent = strstr(argv[a], "_t_") != NULL;
+			bool wpre = translucent && [fragLib.functionNames containsObject:@"shade_own_wpre_fs"];  // (as mcown.m mco_draw asks)
+			gFlow = wpre && ![fsrc containsString:@"#define SHADE_LEAN_NOFALLS"];
 			int *ks = translucent ? tKinds : oKinds;
 			int nk = translucent ? (int) (sizeof tKinds / sizeof tKinds[0]) : (int) (sizeof oKinds / sizeof oKinds[0]);
 			for (int k = 0; k < nk; k++)
-				for (int f = 0; f < 2; f++) pso(ks[k], formats[f], 1);
-			printf("%s  %s (%.0f ms compile)\n", fails == failsBefore ? "OK  " : "FAIL", argv[a], fms);
+				for (int f = 0; f < 2; f++) {
+					pso(ks[k], formats[f], 1, false, false);
+					if (wpre) pso(ks[k] | 1 << 10, formats[f], 1, false, false);
+					if (!strstr(argv[a], "_gi_")) continue; // (path-traced GI's variants: with its guide attachments too)
+					pso(ks[k], formats[f], 1, true, false);
+					if (translucent) pso(ks[k], formats[f], 1, true, true);
+					if (wpre) {
+						pso(ks[k] | 1 << 10, formats[f], 1, true, false);
+						pso(ks[k] | 1 << 10, formats[f], 1, true, true);
+					}
+				}
+			printf("%s  %s (%.0f ms compile%s)\n", fails == failsBefore ? "OK  " : "FAIL", argv[a], fms, wpre ? ", with the water pre-pass" : "");
 			fragLib = nil;
 		}
 		return fails ? 1 : 0;

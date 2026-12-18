@@ -63,20 +63,191 @@ static inline float3 shadeVanillaOut(float3 srgb, constant ShadeLook &L) {
 #endif
 }
 
+#ifdef MCOPT_GI
+// Exact multiplicative part of the final environmental fog. The GI resolve
+// applies the same RGB transmission to replacement and newly traced radiance.
+static inline float3 shadeFogTransmission(float opacity, constant ShadeFrame &f) {
+	float transmittance = 1.0 - saturate(opacity);
+	return f.flags.y == 1 ? pow(transmittance, float3(2.6, 1.25, 1.0)) : float3(transmittance);
+}
+
+#endif
 // shadeFinish for both targets: exposure (+ tone curve in RGBA8), then the game's own fog colour where it applies.
 static inline float3 shadeFinish2(float3 radiance, float vanillaFog, constant ShadeFrame &f, constant ShadeLook &L, float ex) {
 #ifdef MCOPT_HDR
 	float3 c = shadeOut(radiance, f, ex);
 	float a = vanillaFog * f.fogColor.a;
 	if (a <= 0.0) return c;
+#ifdef MCOPT_GI
+	float3 t = shadeFogTransmission(a, f);
+#else
 	float3 t = f.flags.y == 1 ? pow(1.0 - a, float3(2.6, 1.25, 1.0)) : float3(1.0 - a);
+#endif
 	return c * t + shadeLdrToHdr(f.fogColor.rgb, L) * (1.0 - t);
 #else
-	return shadeFinish(radiance, vanillaFog, f);
+	return shadeFinish(radiance, vanillaFog, f, L.dt.z);
 #endif
 }
 
 // ---- lighting model v2 (E09 steps 1-7, 11) -------------------------------------------------------------------------------
+static inline half shadeCaveSurface(half sky, constant ShadeLook &L) {
+	return L.dt.z > 0.0 ? half(L.dt.z) * (1.0h - smoothstep(0.0h, half(5.0 / 15.0), sky)) : 0.0h;
+}
+
+// Adjust the common torch colour before the emitter's own tint is applied.
+static inline half3 shadeCaveTorchTint(half cave) {
+	return mix(half3(1.0h), half3(0.76h, 1.20h, 1.42h), cave);
+}
+
+static inline float3 shadeCaveDynamicColor(half sky, constant ShadeFrame &f, constant ShadeLook &L) {
+	half cave = shadeCaveSurface(sky, L);
+	return cave > 0.0h ? f.ambientBlock.xyz * float3(shadeCaveTorchTint(cave)) : f.ambientBlock.xyz;
+}
+
+constant half SHADE_LICHEN_LIGHT = half(7.0 / 15.0);
+
+static inline bool shadeInRect(float2 uv, float4 r) {
+	return all(r.zw > r.xy) && all(uv >= r.xy - 0.000008) && all(uv <= r.zw + 0.000008);
+}
+
+// ---- (look pass) glowing blocks' colour ------------------------------------------------------------------------------------
+// ShadeLook.lookEm.x, the glowing blocks' look (packed by ShadeLook.emissiveLook(), live; float-exact, < 2^24):
+//   bit 0       mcopt.shade.lava.look      lava glows in its own texture's colours (0: the colour ramp before it)
+//   bit 1       mcopt.shade.emissive.look  flames, lanterns, glowstone glow in their own hue (0: one fixed orange)
+//   bits 2-11   mcopt.shade.lava.churn     x 100 (0..300): the drift of hot and cool patches across lava
+//   bits 12-18  mcopt.shade.lava.core      x 100 (0..100): how far lava's hottest texels go toward a warm white
+//   bit 19      mcopt.shade.light.pool     block light's steeper curve (shadeBlockCurve; colorlight.metal gets it as tune.z < 0)
+//   bits 20-22  mcopt.shade.light.ember    x 7 (0..7): green albedo's share pulled to its own grey under block light outdoors (shadeEmberAlbedo)
+//   bit 23      mcopt.shade.emissive.tint  warm emitters' hottest texels keep their own tint under white (shadeWarmGlow2)
+#define SHADE_EM_LAVA 1
+#define SHADE_EM_WARM 2
+#define SHADE_EM_TINT 8388608
+static inline bool shadeEmLook(constant ShadeLook &L, int bit) { return (int(L.lookEm.x) & bit) != 0; }
+static inline float shadeLavaChurn(constant ShadeLook &L) { return float((int(L.lookEm.x) >> 2) & 1023) * 0.01; }
+static inline float shadeLavaCore(constant ShadeLook &L) { return float((int(L.lookEm.x) >> 12) & 127) * 0.01; }
+
+// A colour's hue kept, its chroma raised (k > 1: toward its strongest channel) or lowered (k < 1: toward white), peak 1.
+static inline float3 shadeHueHold(float3 c, float k) {
+	float m = max(max(c.r, c.g), max(c.b, 1e-4));
+	return pow(saturate(c / m), float3(k));
+}
+
+// Lava's own glow from its linear texel: heat from the texel's brightness (the sprite's dark crust cold, its bright veins hot),
+// nudged by a slow drift of hot and cool patches across the pool (world xz in blocks, wrapped every 2048 blocks: every frequency
+// below is a whole number of cycles per 2048, so the wrap shows no seam; t the sky's slow clock in s, churn its strength). Cold: the
+// texture's own orange crust; hot: brighter and a little paler, the hottest toward a warm white (core 0..1). The brightness spans
+// about 4.6x from crust to veins (the sprite itself spans ~1.7x): wider and the veins read as polka dots, and a distant
+// (minified, averaged) texel would get a different colour than the near pixels' mean.
+#define SHADE_LAVA_CYCLE (6.2831853 / 2048.0)
+static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn, float core) {
+	float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
+	float heat = smoothstep(0.07, 0.60, l);
+	if (churn > 0.0) {
+		float2 q = wxz * SHADE_LAVA_CYCLE;
+		float n = sin(q.x * 112.0 + t * 0.060 + sin(q.y * 87.0 + t * 0.13)) * sin(q.y * 131.0 - t * 0.055 - sin(q.x * 75.0 - t * 0.083));
+		heat = saturate(heat + churn * 0.16 * n);
+	}
+	// the texture's own hue, a little more orange: its crust is linear 1 : .125-.17 : .01, raised to g/r ~ .15-.2 (lv4 A/B: .2-.25
+	// read 30-33 degrees on screen under epic's highlight keep; the target is 15-25), its veins paler still
+	float3 hue = shadeHueHold(lin, mix(0.9, 0.7, heat));
+	hue = mix(hue, float3(1.0, 0.82, 0.58), 0.55 * core * smoothstep(0.80, 1.0, heat));
+	return hue * (0.9 * exp2(2.2 * heat));
+}
+
+// A warm emitter's texel (flame, lantern, glowstone, shroomlight) in its own hue: richer where the texel is darker, toward a warm
+// white at its hottest texels. cov: the warm-core mask (0..1), luma: the texel's display luma.
+// (mcopt.shade.emissive.tint) A pale cool emitter's texel (sea lantern) in its own hue, chroma raised (k 2) so its aqua reads, and
+// its brightness squared so the face keeps the sprite's pattern instead of one flat pale plate (lt3: gains .4-.9 all landed the
+// centre at sRGB 225-236, none clipped; the old torch-lit face sat at (241,232,222), cream).
+// The sea lantern's sprite (ShadePbr: u0, v0, u1, v1 in ShadeLook.seaLantern): the cool glow is its own, not every pale face
+// at block light 15 (rv round 1: snow, quartz, white concrete beside a lantern with smooth lighting off, other level-15 emitters)
+static inline bool shadeSeaLanternAt(float2 uv, constant ShadeLook &L) {
+	return shadeInRect(uv, L.seaLantern);
+}
+static inline float3 shadeCoolGlow(float3 lin, float cov) {
+	float m = max(max(lin.r, lin.g), lin.b);
+	return shadeHueHold(lin, 2.0) * (m * m * cov * 0.8);
+}
+static inline float3 shadeWarmGlow2(float3 lin, float luma, float cov, bool tint) {
+	float hot = smoothstep(0.74, 0.95, luma);
+	if (tint) {
+		// (mcopt.shade.emissive.tint) the hottest texels keep the sprite's own hue, raised in chroma, and a gentler gain: through the
+		// display curve's shoulder a pale (1, .86, .62) at 4.8x went flat white over 14 % of a glowstone (lroomclose); the darker
+		// texels keep their contrast to them, so the sprite's pattern reads
+		// an already coloured hot texel (shroomlight's (254, 221, 159): linear min/max .36) gets half the chroma raise: at k 3 fantasy's
+		// grade floored its blue, a flat saturated yellow plate (rv round 1: top 5 % (255, 225, 11)); glowstone's pale ones (.71) keep k 3
+		float pale = min(min(lin.r, lin.g), lin.b) / max(max(max(lin.r, lin.g), lin.b), 1e-4);
+		float3 hue = shadeHueHold(lin, mix(1.35, 3.0, hot * mix(0.5, 1.0, smoothstep(0.3, 0.7, pale))));
+		return hue * (cov * mix(2.6, 3.0, hot));
+	}
+	// the hottest texels stay a pale warm yellow in their own hue, under white: 7.5x toward (1,.88,.7) clipped glowstone and
+	// shroomlight's centres to pure white
+	float3 hue = mix(shadeHueHold(lin, mix(1.35, 1.0, hot)), float3(1.0, 0.86, 0.62), 0.25 * hot);
+	return hue * (cov * mix(3.0, 4.8, hot));
+}
+
+// Lava's glow for both terrains (terrain_own.metal, far_terrain.metal), from the sprite's own texel (display-encoded; not the
+// vertex colour, which carries the faces' shading: the sides of a fall would read cold). churnFade: the drift's share here (1 near,
+// 0 far). Without mcopt.shade.lava.look, the colour ramp from before it.
+static inline float3 shadeLavaGlow(float3 srgb, float2 wxz, float churnFade, bool netherLit, constant ShadeLook &L) {
+	float k = (netherLit ? 1.15 : 1.0) * L.user0.w;
+	if (shadeEmLook(L, SHADE_EM_LAVA))
+		return shadeLavaGlow2(float3(shadeToLinear(half3(srgb))), wxz, L.clock2.x, shadeLavaChurn(L) * churnFade, shadeLavaCore(L)) * k;
+	half heat = saturate((shadeLumaH(half3(srgb)) - 0.22h) * 1.85h);
+	float h2 = float(heat * heat);
+	return mix(float3(1.0, 0.24, 0.015), float3(1.0, 0.80, 0.24), h2) * ((2.2 + 15.0 * h2) * k);
+}
+
+// A warm emitter's glow for both terrains: its own hue (mcopt.shade.emissive.look) or the fixed orange ramp from before it.
+static inline float3 shadeWarmGlow(float3 srgb, half luma, float cov, bool netherLit, constant ShadeLook &L) {
+	if (shadeEmLook(L, SHADE_EM_WARM))
+		return shadeWarmGlow2(float3(shadeToLinear(half3(srgb))), float(luma), cov, shadeEmLook(L, SHADE_EM_TINT)) * ((netherLit ? 1.25 : 1.0) * L.user0.w);
+	half hotTip = smoothstep(0.76h, 0.94h, luma);
+	return mix(float3(1.0, 0.52, 0.10), float3(1.0, 0.92, 0.65), float(hotTip)) * (cov * (netherLit ? 9.5 : 7.5) * L.user0.w);
+}
+
+static inline bool shadeCaveLichen(float2 uv, constant ShadeLook &L) {
+	float2 lo = float2(L.gradeIn[0].w, L.gradeIn[1].w);
+	float2 hi = float2(L.gradeIn[2].w, L.gradeOut[0].w);
+	// Allow half a packed UV step at the sprite edges. The atlas pads adjacent sprites.
+	return L.dt.z > 0.0 && all(hi > lo) && all(uv >= lo - 0.000008) && all(uv <= hi + 0.000008);
+}
+
+static inline half shadeCaveLichenOrdinary(half block) {
+	// Smooth UV2 can straddle adjacent levels. Fade in ordinary light above the lichen's own level.
+	return smoothstep(SHADE_LICHEN_LIGHT, half(8.0 / 15.0), block);
+}
+
+static inline half shadeCaveWeakBlend(half sky, half coverage, constant ShadeLook &L) {
+	return coverage * saturate(4.0h * shadeCaveSurface(sky, L));
+}
+
+// Approximate vanilla's weak display-light response through the HDR tone curve. This is calibrated
+// for weak block light in a dark adapted cave and uses a fixed tint independent of the torch controls.
+static inline half3 shadeCaveWeakGlow(half block, constant ShadeLook &L) {
+	// Berry vines emit level 14. Above the other weak emitters' range, compress their high end.
+	half response = 4.0h - 3.0h * block + 4.0h * max(block - SHADE_LICHEN_LIGHT, 0.0h);
+	half strength = half(L.fantasy.w);
+	half gain = mix(0.80h, 1.0h, min(strength, 1.0h)) + max(strength - 1.0h, 0.0h);
+	half power = gain * 0.38h * block * block / response;
+	return power * half3(1.35h, 1.04h, 0.66h);
+}
+
+static inline half3 shadeCaveBlockResponse(half3 torch, half block, half cave, half weak, bool lichen, constant ShadeLook &L) {
+	if (lichen) {
+		// The material contributes level 7 even if meshing averages its baked light below that.
+		// Only stronger baked light brings back the ordinary curve on the emitter itself.
+		half own = saturate(4.0h * cave) * (1.0h - shadeCaveLichenOrdinary(block));
+		if (own > 0.0h) {
+			half3 selfLight = shadeCaveWeakGlow(SHADE_LICHEN_LIGHT, L);
+			return own == 1.0h ? selfLight : mix(torch, selfLight, own);
+		}
+	} else if (weak > 0.0h && block > 0.0h) {
+		return mix(torch, shadeCaveWeakGlow(block, L), weak);
+	}
+	return torch;
+}
+
 // M1's directional sky light and foliage terms, plus: a slight wrap on the sun term, the art layer's ambient tint, a warm
 // fill in shadow (light bounced off the sunlit surroundings), a broader block-light curve (hot core, long tail) that fades a
 // little by day, a cool minimum light in caves, and a gentle east/west face separation for readability. Light levels 0..1.
@@ -88,6 +259,42 @@ static inline float shadeLook2Near(float3 p, constant ShadeLook &L) {
 	return L.look2a.w > 0.0 ? 1.0 - smoothstep(0.5 * L.look2a.w, L.look2a.w, length(p)) : 1.0;
 }
 
+// The water surface and DH's translucent terrain compile separately. Keep the optics common to both here.
+// Schlick's Fresnel for water (n = 1.333, f0 = 0.0204), cosine on the air side.
+static inline float shadeWaterFresnel(float cosT) {
+	float m = 1.0 - saturate(cosT);
+	float m2 = m * m;
+	return 0.0204 + 0.9796 * m2 * m2 * m;
+}
+
+// Absorption (1/block) from the biome's water colour (the vertex tint, linear): pure water's red-first absorption plus the
+// tint's own darkness per channel (vanilla's default blue gives clear teal shallows and deep blue; swamp water turns green
+// and murky; warm oceans stay clear cyan).
+static inline float3 shadeWaterSigmaALin(float3 tintLinear) {
+	float3 t = max(tintLinear, float3(0.004));
+	return float3(0.26, 0.07, 0.035) + 0.09 * -log(t);
+}
+static inline float3 shadeWaterSigmaA(half3 tint) {
+	// (2.0.1 opt) exact algebraic simplification: -log(max(pow(tint, 2.2), 0.004)) == -2.2*ln(2)*log2(max(tint, 0.004^(1/2.2)))
+	return float3(0.26, 0.07, 0.035) + float3((-0.09h * 2.2h * 0.693147h) * log2(max(tint, half3(0.08138h))));
+}
+#define SHADE_WATER_SIGMA_S 0.022 // scattering (1/block), grey: the blue of deep water comes from absorbing red and green
+
+static inline half3 shadeWaterExtinction(half3 tint, constant ShadeLook *look) {
+	half3 sigmaA = half3(shadeWaterSigmaA(tint));
+	if (look != nullptr) {
+		float4 uw = look->vl;
+		if (uw.w > 0.0) sigmaA = mix(sigmaA, half3(shadeWaterSigmaALin(uw.rgb)), half(uw.w));
+		float clarity = look->grade0.w;
+		if (clarity > 0.0) sigmaA /= half(clarity);
+	}
+	return sigmaA + half3(SHADE_WATER_SIGMA_S);
+}
+
+static inline float3 shadeWaterScatter(float3 lit, half3 sigmaT) {
+	return lit * float3(exp(-sigmaT * 2.0h) * (half3(SHADE_WATER_SIGMA_S) / sigmaT) * 0.8h);
+}
+
 // (fantasy style, Fantasy.java) The diffuse term of a solid surface: max(N.L, 0) with the terminator smoothed by softness 0
 // (the other styles' exact numbers) .. 1 (a smoothstep from -0.25 to 0.75 of N.L, so the day/night line of a hill is a
 // gradient and the shaded side keeps ~15 % of the light instead of none: never crushed to black).
@@ -96,12 +303,61 @@ static inline half shadeSunShape(half nl, float softness) {
 	return softness > 0.0 ? mix(base, half(smoothstep(-0.25, 0.75, float(nl))), half(saturate(softness))) : base;
 }
 
-// (fantasy style) The block-light curve F(b) = (2.2 b^7 + 0.55 b^2.4) / 2.75 blended toward a broader falloff (reach 0 = F):
+// (fantasy style) The block-light curve F(b) = 0.76 b^9 + 0.24 b^3.2 (hot core, steep falloff) blended toward a broader falloff (reach 0 = F):
 // a torch keeps more of its energy far from the light, so a lantern's pool is larger and softer and coloured lights read further.
-static inline half shadeBlockCurve(half block, float reach) {
-	half b7 = block * block * block; b7 = b7 * b7 * block;
-	half f = (half(2.2) * b7 + half(0.55) * pow(max(block, half(1e-3)), half(2.4))) * half(1.0 / 2.75);
+// (look pass) with mcopt.shade.light.pool (ShadeLook.lookEm.x bit 2^19) the curve is steeper in its tail: 0.4 b^12 + 0.6 b^5
+// matches the old curve at levels 12-15 and stays within ~15 % down to level 9 (rooms lit by glowstone and lanterns), but is
+// half of it at level 6 and a quarter at level 4, so a torch lights a pool around itself (night meadows and lava-lit walls were
+// flooded flat) and a base torched every 4-5 blocks still reads lit (0.75 b^12 + 0.25 b^7 left dark gaps there;
+// 0.7 b^12 + 0.3 b^5 and 0.68 b^12 + 0.32 b^4 left rooms near-black). Indoors (overworld, the surface's sky light under ~0.4,
+// shadeIndoor) it fades back to the old curve: the steep one took 0.34 EV off a room lit by glowstone and lanterns (lroom, raster,
+// exposure already at its bound; the path tracer meters it 1.2 EV brighter still), so rooms and caves keep the old light and
+// the open air (and the Nether, sky light 0 there: shadeIndoor is overworld only) gets the pools. colorlight.metal shadeClCurve must stay the same curve.
+static inline half shadeIndoor(half sky, constant ShadeFrame &f) {
+	return f.flags.x == SHADE_DIM_OVERWORLD ? half(1.0) - smoothstep(half(0.2), half(0.6), sky) : half(0.0);
+}
+// (look pass, mcopt.shade.light.ember, ShadeLook.lookEm.x bits 20-22) How much of a green albedo's colour block light sees, outdoors
+// in the overworld: a torch on grass read lime (lmeadow_night display (133,118,8), hue 53) because the RGB product of an amber light
+// (3.8, 1.62, .38: no blue) and a green albedo (red low, green high) keeps the albedo's green and the light's red and nothing else.
+// Leaves and grass reflect strongly past ~700 nm (chlorophyll's red edge), where a flame puts most of its light, so under it they
+// read brown-olive rather than lime. The weight pulls the albedo toward its own luminance for the block-light term only, by the
+// key's strength times how green the albedo is ((g - max(r, b)) / g: grass and leaves ~.6; stone, sand, wood, flowers ~0), faded out
+// indoors (shadeIndoor) so rooms and caves keep the light they had. Only plants: the biome tint (vertex colour: grass, leaves, vines,
+// ferns) must be green too, so lime concrete, green wool, emerald and the mobs (entities pass no ember) keep their colour (rv round 1).
+// terrain_own computes it and passes it to shadeLit2 and to its coloured and held-light terms, so those use the same albedo.
+static inline half shadeEmberWeight(half3 albedo, half3 tint, half sky, constant ShadeFrame &f, constant ShadeLook &L) {
+	int k = (int(L.lookEm.x) >> 20) & 7;
+	if (k == 0 || f.flags.x != SHADE_DIM_OVERWORLD) return half(0.0);
+	half green = (albedo.g - max(albedo.r, albedo.b)) / max(albedo.g, half(1e-3));
+	half plant = (tint.g - max(tint.r, tint.b)) / max(tint.g, half(1e-3)); // plains grass .23, birch .23, spruce .37; untinted 0
+	return half(float(k) / 7.0) * smoothstep(half(0.1), half(0.4), green) * smoothstep(half(0.04), half(0.12), plant)
+		* (half(1.0) - shadeIndoor(sky, f));
+}
+// The albedo the block-light term sees: toward the albedo's own luminance in a warm grey (red over green, little blue: the red edge
+// under a flame-weighted light; luminance kept). lt1 run, a plain grey target: grass under a torch 39-42 degrees (HEAD 54), still
+// a little yellow. lt4, (1.2, .95, .7): lmeadow_night pool 33.5-36.7 degrees (fantasy 39.8), S .72-.95; lt8, (1.25, .9, .6):
+// 32.4-36.0 (fantasy 38.5), while a torch on stone reads 30.0-31.6 (fantasy 33.7): grass stayed 3-5 degrees yellower, one more step.
+static inline half3 shadeEmberAlbedo(half3 albedo, half ember) {
+	return mix(albedo, shadeLumaH(albedo) * half3(1.35h, 0.85h, 0.5h), ember);
+}
+static inline half shadeBlockCurve(half block, half indoor, constant ShadeLook &L) {
+	float reach = L.fantasy.z;
+	half b3 = block * block * block;
+	half b9 = b3 * b3 * b3;
+	half f;
+	f = half(0.76) * b9 + half(0.24) * pow(max(block, half(1e-3)), half(3.2));
+	if ((int(L.lookEm.x) & 524288) != 0 && indoor < half(1.0)) {
+		half b5 = b3 * block * block;
+		f = mix(half(0.4) * b9 * b3 + half(0.6) * b5, f, indoor);
+	}
 	return reach > 0.0 ? mix(f, half(pow(max(float(block), 1e-3), 2.6)), half(saturate(reach))) : f;
+}
+
+static inline half shadeCaveTorchCurve(half block, half base, half cave) {
+	// A linear tail at the lowest levels, with the endpoints kept at zero and one.
+	half b2 = block * block;
+	half pool = b2 * (0.40h + 0.60h * b2 * block) + 0.12h * block * (1.0h - block);
+	return mix(base, max(base, pool), cave);
 }
 
 // (fantasy style) The sky's fill toward a cool violet-indigo (luminance kept) and a touch stronger, so what the sun doesn't
@@ -179,7 +435,20 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 // p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
 // float3(0.0), and the rim is then skipped by its own guard.
 static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow, bool thin, bool foliage, constant ShadeFrame &f,
-                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0)) {
+#ifdef MCOPT_GI
+                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false,
+                        half ember = 0.0h, thread float3 *replaceDiffuse = nullptr, bool traceBlock = false, thread half *caveFace = nullptr,
+                        thread half3 *giAlbedo = nullptr) {
+#else
+                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false
+#ifdef SHADE_AO
+                        , half visibility = 1.0h, half blockVisibility = 1.0h
+#ifdef SHADE_SSGI
+                        , half4 bounceLight = half4(0.0h)
+#endif
+#endif
+                        , half ember = 0.0h) {
+#endif
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
 	half nl = half(dot(float3(n), Ld));
@@ -200,14 +469,19 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	half3 fill = sun * (half(L.ambientArt.w) * (half(1.0) - shadow * saturate(nl)) * g * g * gate) * half3(L.bounce.rgb);
 	// block light: F(b) = 2.2 b^7 + 0.55 b^2.4 (normalized to 1 at b = 1), a little weaker in daylight
 	// (2.0.1 opt) outdoor pixels with block == 0 skip pow(block, 2.4) + smoothstep completely (exact in FP16)
+	half cave = shadeCaveSurface(sky, L);
 	half3 torch = half3(0.0h);
 	if (block > half(0.0)) {
 		// (fantasy) shadeBlockCurve: with reach 0 it returns exactly the inlined F(b) below, so the other styles are unchanged
-		half F = shadeBlockCurve(block, L.fantasy.z);
+		half F = shadeBlockCurve(block, shadeIndoor(sky, f), L);
 		half day = half(saturate(f.sunDirWorld.w * 4.0 + 0.2));
 		torch = half3(f.ambientBlock.xyz) * F * (half(1.0) - half(0.25) * smoothstep(half(0.5), half(1.0), sky) * day);
+		if (cave > 0.0h) {
+			torch = half3(f.ambientBlock.xyz) * shadeCaveTorchTint(cave) * shadeCaveTorchCurve(block, F, cave);
+		}
 	}
-	half3 minimum = half(f.ambientBlock.w) * mix(half3(0.9h, 1.0h, 1.38h), half3(1.0h), g); // caves: a cool floor
+	if (cave > 0.0h) torch = shadeCaveBlockResponse(torch, block, cave, weak, lichen, L);
+	half3 minimum = half(f.ambientBlock.w) * mix(half3(0.94h, 0.98h, 1.08h), half3(1.0h), g); // caves: subtle cool-neutral floor
 	if (L.user3.x > 0.0) {
 		// Use the surface's skylight, never the camera's: a bright garden seen through a doorway stays bright.
 		// Open shade retains sky fill; enclosed surfaces lose more of the artistic ambient and bounce.
@@ -224,6 +498,8 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 			minimum *= mix(half(1.0), half(0.75), extra);
 		}
 	}
+	// A deeper diffuse floor with a small green bias in place of blue.
+	if (cave > 0.0h) minimum *= mix(half3(1.0h), half3(0.58h, 0.56h, 0.30h), cave);
 	if (SHADE_CAMERA_UNDERWATER(f)) { // the camera is under water: daylight arrives filtered by the water above
 		direct *= half3(0.22h, 0.5h, 0.62h);
 		ambient *= half3(0.35h, 0.62h, 0.8h);
@@ -231,7 +507,62 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	}
 	half face = half(1.0) - half(0.06) * abs(n.x) * (half(1.0) - abs(n.y));
 	if (L.look2a.y > 0.0 && !thin) face *= half(1.0 - L.look2a.y * look2Near * (1.0 - abs(float(n.y)))); // (1.2.9 look pass) side faces darker
-	float3 lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
+#ifdef MCOPT_GI
+	half giFaceBefore = face;
+#endif
+	if (!thin && !foliage && sky < 0.45h) {
+		// Preserve 3D cardinal face separation in dark caves and unlit overhangs so walls/ceilings never flatten out.
+		half darkFace = 1.0h - smoothstep(0.05h, 0.45h, sky);
+		half3 an = abs(n);
+		half card = (an.x * 0.68h + an.z * 0.82h + an.y * (n.y >= 0.0h ? 1.0h : 0.58h)) / max(an.x + an.y + an.z, 1e-3h);
+		face *= mix(1.0h, card, darkFace * 0.85h);
+	}
+#ifdef MCOPT_GI
+	// The GI resolve: this cave and overhang face darkening, which the traced light that replaces block light must follow.
+	if (caveFace != nullptr) *caveFace = face / max(giFaceBefore, half(1e-3));
+#endif
+	if (cave > 0.0h && !thin && !foliage) {
+		// Restore some of the cardinal contrast without swallowing the diffuse light on walls.
+		half cardinal = shadeVanillaFace(n, SHADE_DIM_OVERWORLD);
+		face = mix(face, cardinal * cardinal, 0.55h * cave);
+	}
+#ifdef MCOPT_GI
+	// The GI resolve replaces the baked diffuse terms while retaining sun, held lights and the
+	// cave floor. Capturing these here also respects the current Natural lighting and face grading.
+	if (block <= half(0.0)) ember = half(0.0);
+	half3 torchAlbedo = ember > half(0.0) ? shadeEmberAlbedo(albedo, ember) : albedo;
+	if (replaceDiffuse != nullptr)
+		*replaceDiffuse = ember > half(0.0) && traceBlock
+			? float3(albedo) * float3((ambient + fill) * face) + float3(torchAlbedo) * float3(torch * face)
+			: float3(albedo) * float3((ambient + fill + (traceBlock ? torch : half3(0.0h))) * face);
+	// (mcopt.shade.light.ember) The path tracer multiplies its traced light (sky and placed light in one) by the receiver's albedo, so
+	// the ember albedo enters there by the block light's share of what the trace replaces (lt5: PT meadow pools stayed at 59 degrees)
+	if (giAlbedo != nullptr) {
+		half3 all = ambient + fill + torch;
+		half share = ember > half(0.0) && traceBlock ? shadeLumaH(torch) / max(shadeLumaH(all), half(1e-4)) : half(0.0);
+		*giAlbedo = mix(albedo, torchAlbedo, saturate(share));
+	}
+#else
+	if (block <= half(0.0)) ember = half(0.0);
+	half3 torchAlbedo = ember > half(0.0) ? shadeEmberAlbedo(albedo, ember) : albedo;
+#endif
+#ifdef SHADE_AO
+	torch *= blockVisibility;
+	ambient *= visibility;
+	fill *= visibility;
+#endif
+#ifdef SHADE_SSGI
+	// Replace warm fill only for the cosine-weighted directions with known radiance.
+	// Bound the diffuse feedback even at double strength. Misses retain their original fill.
+	half gain = min(half(L.dimTint.x), 0.95h / max(bounceLight.a, 0.001h));
+	fill = fill * (1.0h - min(1.0h, gain) * bounceLight.a) + gain * bounceLight.rgb;
+#endif
+	float3 lit;
+	if (ember > half(0.0)) {
+		lit = float3(albedo) * float3((direct + ambient + fill + minimum) * face) + float3(torchAlbedo) * float3(torch * face);
+	} else {
+		lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
+	}
 	// (1.2.9 look pass, Look2 sheen; ShadeLook.look2a.x, 0 = 1.2.8) plants and leaves against the sun: light scattered forward through
 	// the thin blades, in the light's colour partly tinted by the plant's own hue (look2a.z: a yellow-green glow), plants x1, leaves x0.5
 	if ((thin || foliage) && L.look2a.x > 0.0 && !SHADE_CAMERA_UNDERWATER(f))
@@ -303,6 +634,21 @@ static float shadeCausticFocus(float2 x, float t, float kk) {
 	float det = (1.0 + kk * float(hs.x)) * (1.0 + kk * float(hs.y)) - kk * kk * float(hs.z) * float(hs.z);
 	return min(1.0 / max(abs(det), 0.18), 4.0);
 }
+#ifdef MCOPT_GI
+// (mcopt.shade.ptgi.test.caustics) The mean of shadeCausticFocus over the bottom and the water clock at kk, in steps of
+// 0.25 from 0 to 10 (a Monte Carlo of four million points each; the GI_CAUSTICS_ONLY fixture measures it on the GPU):
+// the focus over it keeps the light's mean, as focusing only moves light. The 0.8 the caustics multiply by is its value
+// near kk 1.9; shallower water averaged darker, deeper brighter.
+constant float SHADE_CAUSTIC_MEAN[41] = {
+	1.0000, 1.0027, 1.0116, 1.0278, 1.0536, 1.0924, 1.1453, 1.2101, 1.2817, 1.3544, 1.4237, 1.4868, 1.5427, 1.5909,
+	1.6281, 1.6535, 1.6671, 1.6710, 1.6668, 1.6553, 1.6374, 1.6140, 1.5858, 1.5547, 1.5224, 1.4903, 1.4588, 1.4280,
+	1.3980, 1.3686, 1.3401, 1.3124, 1.2856, 1.2597, 1.2347, 1.2106, 1.1874, 1.1650, 1.1433, 1.1222, 1.1016};
+static inline float shadeCausticMean(float kk) {
+	float x = clamp(kk * 4.0, 0.0, 40.0);
+	int i = min(int(x), 39);
+	return mix(SHADE_CAUSTIC_MEAN[i], SHADE_CAUSTIC_MEAN[i + 1], x - float(i));
+}
+#endif
 
 // (1.2.8, Gael at 1080p: "caustics only show from under water") How the caustics thin out with the pixel's footprint (blocks per
 // pixel): their bright lines (~0.15 block) under ~2 pixels would alias, so first the focus softens (x: the scale of kk, broader and
@@ -337,6 +683,19 @@ constant float2 SHADE_VOGEL8[8] = {
 #define SHADE_PCSS_TAPS 8
 #define SHADE_PCSS_FAR 40.0 // blocks: PCSS within, M1's tent beyond
 
+#ifndef SHADE_OWN_TRANSLUCENT
+// At grazing incidence a circular kernel in the map reaches 1 / lightY times farther along
+// the ground than across it. Project a ground disc into the map instead: shorten only its
+// component along projected world up (texture v runs down). Both gathers and every PCF tap
+// use this basis. No change to the centre, reference depth, or bias at a block's foot.
+static inline float2x2 shadeGroundPcss(float2x2 disc, float2 clipUp, float lightY) {
+	float2 axis = normalize(clipUp * float2(1.0, -1.0));
+	float squash = (1.0 - lightY) * (1.0 - smoothstep(0.16, 0.25, lightY));
+	float2 along = axis * disc;
+	return disc - float2x2(axis * along.x, axis * along.y) * squash;
+}
+#endif
+
 static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFrame &f, constant ShadeLook &L, float3 p, half3 n, bool thin,
                          bool foliage, float2 pixel, half sky) {
 	if (f.flags.z == 0 || shadeDev(f, SHADE_DEV_NO_SHADOW)) return half(1.0);
@@ -344,8 +703,8 @@ static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFr
 	float3 Ld = f.lightDirWorld.xyz;
 	float nl = thin ? 1.0 : dot(float3(n), Ld);
 	if (nl <= 0.0) return half(1.0);
-	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
-	float3 dir = thin ? Ld * 1.5 : float3(n) * 0.75 + Ld * (0.5 + 0.75 * tanT);
+	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
+	float3 dir = thin ? Ld * 1.5 : float3(n) * 1.15 + Ld * (0.4 + 0.35 * tanT);
 	float texelUv = f.shadowParams.x;
 	// near cascade
 	float4 c = f.shadowViewProj[0] * float4(p + dir * f.cascadeSplits.z, 1.0);
@@ -373,6 +732,10 @@ static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFr
 #endif
 		float csX, csY = sincos(rot, csX);
 		float2x2 R = float2x2(csX, csY, -csY, csX);
+#ifndef SHADE_OWN_TRANSLUCENT
+		if (!thin && !foliage && n.y == 1.0h && Ld.y < 0.25)
+			R = shadeGroundPcss(R, f.shadowViewProj[0][1].xy, Ld.y);
+#endif
 		constexpr sampler pt(filter::nearest, address::clamp_to_edge);
 		float2 o = R * float2(0.7, 0.25) * searchTex * texelUv;
 		float4 d0 = map.gather(pt, uv + o, 0u);
@@ -434,6 +797,37 @@ static inline float shadeLayerDepth(float yc, float dy, float t, float y0, float
 	return (below + above) * (t / span);
 }
 
+// A descending ray crosses denser air and reads the horizon of the outdoor LUT for its aerial blend.
+static inline float shadeCaveDown(float dy, constant ShadeLook &L) {
+	return L.dt.z > 0.0 ? L.dt.z * smoothstep(0.15, 0.65, -dy) : 0.0;
+}
+
+static inline float shadeCaveHazeDensity(float dy, float distance, constant ShadeLook &L) {
+	// Keep local cave fill. The extra cut is for long rays through the low mist and haze.
+	return 1.0 - 0.35 * shadeCaveDown(dy, L) * smoothstep(24.0, 96.0, distance);
+}
+
+// Reduce outdoor sky blending throughout an enclosed view, with a stronger reduction down a shaft.
+static inline float shadeCaveAerialScale(float dy, constant ShadeLook &L) {
+	return 1.0 - 0.75 * L.dt.z - 0.25 * shadeCaveDown(dy, L);
+}
+
+// The aerial blend's raw share before its threshold (the cloud weights near the border read it too).
+static inline float shadeAerialAp(float d, float dy, constant ShadeFrame &f, constant ShadeLook &L) {
+	float ap = (1.0 - exp(-d * f.fogSky.z)) * f.fogSky.w * (1.0 - f.fogColor.a);
+	if (shadeAirSmooth(L)) ap *= shadeAirSky(L);
+	if (L.dt.z > 0.0) ap *= shadeCaveAerialScale(dy, L);
+	return ap;
+}
+
+static inline float shadeAerialMixOf(float ap, constant ShadeLook &L) {
+	return shadeAirSmooth(L) ? ap * 0.6 * smoothstep(0.002, 0.004, ap) : (ap > 0.002 ? ap * 0.6 : 0.0);
+}
+
+static inline float shadeAerialMix(float d, float dy, constant ShadeFrame &f, constant ShadeLook &L) {
+	return shadeAerialMixOf(shadeAerialAp(d, dy, f, L), L);
+}
+
 // Transmittance of the local haze + mist between the camera and camera-relative p (for fog glow and the VL module).
 static inline float3 shadeHazeTransmittance(float3 p, constant ShadeFrame &f, constant ShadeLook &L) {
 	float t = length(p);
@@ -441,7 +835,9 @@ static inline float3 shadeHazeTransmittance(float3 p, constant ShadeFrame &f, co
 	float yc = f.cameraBlock.y + f.cameraFract.y;
 	float dR = shadeLayerDepth(yc, dy, t, L.fogMisc.x, L.fogR.w);
 	float dM = shadeLayerDepth(yc, dy, t, L.fogM.z, L.fogM.y);
-	return exp(-(L.fogR.rgb * dR + L.fogM.x * dM));
+	float3 tau = L.fogR.rgb * dR + L.fogM.x * dM;
+	if (L.dt.z > 0.0) tau *= shadeCaveHazeDensity(dy, t, L);
+	return exp(-tau);
 }
 
 // Light scattered toward the camera by the haze (Rayleigh-like, bluish) and the mist (Mie, forward-scattering) between the
@@ -457,6 +853,11 @@ static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f,
 	float dM = shadeLayerDepth(yc, v.y, t, L.fogM.z, L.fogM.y);
 	float3 tauR = L.fogR.rgb * dR;
 	float tauM = L.fogM.x * dM;
+	if (L.dt.z > 0.0) {
+		float density = shadeCaveHazeDensity(v.y, t, L);
+		tauR *= density;
+		tauM *= density;
+	}
 	float3 tau = tauR + tauM;
 	T = exp(-tau);
 	float nu = dot(v, f.lightDirWorld.xyz);
@@ -540,16 +941,30 @@ static inline float3 shadeFantasyMistGlow(float3 p, constant ShadeFrame &f, cons
 // M3: R (ShadeResources, may be nullptr): the sky behind includes the volumetric clouds there (distant terrain melts into the
 // cloudy sky the sky pass drew, not into a clear one).
 static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float chunkFade, texture2d<half> lut, sampler s,
+#ifdef MCOPT_GI
+                           constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources *R = nullptr, bool leanFog = false,
+                           thread float *hdrTransmission = nullptr) {
+	if (!shadeFeature(L, SHADE_FEATURE_HAZE)) {
+		float scale = L.dt.z > 0.0 ? shadeCaveAerialScale(p.y / max(length(p), 1e-4), L) : 1.0;
+		return shadeFogAir(radiance, p, vanillaFog, lut, s, f, scale, hdrTransmission);
+	}
+#else
                            constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources *R = nullptr, bool leanFog = false) {
-	if (!shadeFeature(L, SHADE_FEATURE_HAZE)) return shadeFogAir(radiance, p, vanillaFog, lut, s, f);
+	if (!shadeFeature(L, SHADE_FEATURE_HAZE)) {
+		float scale = L.dt.z > 0.0 ? shadeCaveAerialScale(p.y / max(length(p), 1e-4), L) : 1.0;
+		return shadeFogAir(radiance, p, vanillaFog, lut, s, f, scale);
+	}
+#endif
 	float d = length(p);
 	float3 v = p / max(d, 1e-4);
 	bool air = f.fogColor.a < 0.5;
-	float ap = (1.0 - exp(-d * f.fogSky.z)) * f.fogSky.w * (1.0 - f.fogColor.a);
 	bool smoothAir = shadeAirSmooth(L);
-	if (smoothAir) ap *= shadeAirSky(L);
-	float apMix = smoothAir ? ap * 0.6 * smoothstep(0.002, 0.004, ap) : (ap > 0.002 ? ap * 0.6 : 0.0);
+	float ap = shadeAerialAp(d, v.y, f, L);
+	float apMix = shadeAerialMixOf(ap, L);
 	if (shadeCloudDev(L, SHADE_CLOUD_DEV_NO_AP)) apMix = 0.0;
+#ifdef MCOPT_GI
+	if (hdrTransmission != nullptr) *hdrTransmission = 1.0 - apMix;
+#endif
 	// (2.0.1 opt) SO_LEAN units are guaranteed inside the border-fog start and faded in (edge == 0): compile out L4 norm + all cloud lookups!
 	if (leanFog) {
 		if (apMix > 0.0) {
@@ -605,28 +1020,23 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 			}
 			if (shadeCloudDev(L, SHADE_CLOUD_DEV_NO_FOG)) wc = 0.0;
 			if (wc > 0.0) {
-				float4 cl = shadeCloudsScreen(v, L, R->cloudScreen);
-				if (L.user4.z > 2.5) {
-					float sharp = smoothstep(0.75, 1.0, edge);
-					if (sharp < 1.0) {
-						float4 soft;
-						if (L.clouds1.x > 0.5 && v.y > 0.03) {
-							soft = shadeCloudsDome(v, L, R->cloudDome);
-						} else {
-							// (2.0.1 opt) 4 cheap bilinear UV-offset taps on cloudScreen instead of 4 full bicubic + mat4 calls (16 -> 4 reads!)
-							float4 cc = L.viewProjNoJitter * float4(v, 0.0);
-							float2 cuv = cc.w > 1e-4 ? saturate(cc.xy / cc.w * 0.5 + 0.5) : float2(0.5);
-							constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
-							const float2 off = float2(0.045, 0.045);
-							soft = 0.25 * (float4(R->cloudScreen.sample(lin, cuv + off, level(0.0)))
-								+ float4(R->cloudScreen.sample(lin, cuv + float2(off.x, -off.y), level(0.0)))
-								+ float4(R->cloudScreen.sample(lin, cuv + float2(-off.x, off.y), level(0.0)))
-								+ float4(R->cloudScreen.sample(lin, cuv - off, level(0.0))));
+				// Offset screen samples project copies of sharp clouds onto foreground terrain.
+				// Where the dome is unavailable, blend from clear sky at the fog border.
+				float sharp = L.user4.z > 2.5 ? smoothstep(0.75, 1.0, edge) : 1.0;
+				bool useDome = L.clouds1.x > 0.5 && v.y > 0.03;
+				if (sharp > 0.0 || useDome) {
+					float4 cl;
+					if (sharp == 0.0 && useDome) {
+						cl = shadeCloudsDome(v, L, R->cloudDome);
+					} else {
+						cl = shadeCloudsScreen(v, L, R->cloudScreen);
+						if (sharp < 1.0) {
+							if (useDome) cl = mix(shadeCloudsDome(v, L, R->cloudDome), cl, sharp);
+							else cl = mix(float4(0.0, 0.0, 0.0, 1.0), cl, sharp);
 						}
-						cl = mix(soft, cl, sharp);
 					}
+					skyBehind = skyBehind * mix(1.0, cl.a, wc) + cl.rgb * wc;
 				}
-				skyBehind = skyBehind * mix(1.0, cl.a, wc) + cl.rgb * wc;
 			}
 		}
 	}
@@ -639,7 +1049,14 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 		radiance = radiance * T + S;
 	}
 #endif
+#ifdef MCOPT_GI
+	if (air && edge > 0.002) {
+		radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+		if (hdrTransmission != nullptr) *hdrTransmission *= 1.0 - edge;
+	}
+#else
 	if (air && edge > 0.002) radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+#endif
 	return radiance;
 }
 
@@ -655,10 +1072,7 @@ static inline float3 shadeAerialSunGlow(float3 p, texture2d<half> lut, sampler s
 	float3 v = p / max(d, 1e-4);
 	if (dot(v.xz, shadeSkyAxis(f)) <= 0.0) return float3(0.0);
 	// (shadeFogAir2's blend weight, the same terms)
-	float ap = (1.0 - exp(-d * f.fogSky.z)) * f.fogSky.w * (1.0 - f.fogColor.a);
-	bool smoothAir = shadeAirSmooth(L);
-	if (smoothAir) ap *= shadeAirSky(L);
-	float apMix = smoothAir ? ap * 0.6 * smoothstep(0.002, 0.004, ap) : (ap > 0.002 ? ap * 0.6 : 0.0);
+	float apMix = shadeAerialMix(d, v.y, f, L);
 	if (apMix <= 0.0) return float3(0.0);
 	float3 vs = float3(v.x, max(v.y, 0.0), v.z);
 	return apMix * max(shadeSkyLookup(vs, lut, s, f) - shadeSkyLookup(vs, lut, s, f, 0.7071068), 0.0);
@@ -677,10 +1091,15 @@ static inline float3 shadeBlackbody(float kelvin) {
 	return mix(float3(1.0), b, 0.55);
 }
 
-// Stars in star space s (unit): a cube map of cells (N per face side), at most one star per cell, tested in the 2x2 cells
-// nearest the direction. Magnitudes skewed to faint ones, temperature mixture of cool, sun-like and hot stars, a Gaussian
-// spot of sigma cells, twinkle growing with the airmass. Returns radiance (unscaled).
-static float3 shadeStars(float3 s, float airmass, float time, float sigmaCells) {
+static inline float shadeStarPulse(uint h, float phase, bool cubic) {
+	float i = floor(phase), t = phase - i;
+	if (cubic) t = t * t * (3.0 - 2.0 * t);
+	return mix(shadeHash01(h ^ uint(i)), shadeHash01(h ^ uint(i + 1.0)), t) - 0.5;
+}
+
+// One fixed catalogue in star space s. Minecraft already shows faint stars before sunset, so keep their original
+// profile at dusk and dawn and blend into the night profile in the same 2x2 search as the moonlight takes over.
+static float3 shadeStars(float3 s, float3 dir, constant ShadeFrame &f, float renderScale, float pixelAngle, float night) {
 	float3 a = abs(s);
 	float2 uv; uint face;
 	if (a.x >= a.y && a.x >= a.z) { uv = s.yz / a.x; face = s.x > 0.0 ? 0u : 1u; }
@@ -689,11 +1108,21 @@ static float3 shadeStars(float3 s, float airmass, float time, float sigmaCells) 
 	const float N = 420.0;
 	float2 cell = (uv * 0.5 + 0.5) * N;
 	float2 base = floor(cell - 0.5);
-	float sig2 = sigmaCells * sigmaCells;
+	// Area per pixel of a perspective projection varies as cos^3. Divide by the cube face's corresponding
+	// factor and work in variance throughout: sigma in render pixels is hypot(0.65 * renderScale, 0.32).
+	float cosView = abs((f.viewProj * float4(dir, 0.0)).w);
+	float ratio = cosView / max(a.x, max(a.y, a.z));
+	float scale = N * f.screen.w / max(abs(f.proj[1][1]), 1e-3);
+	float sigmaPx = 0.65 * renderScale;
+	float sig2 = (sigmaPx * sigmaPx + 0.32 * 0.32) * scale * scale * ratio * ratio * ratio;
+	if (night < 1.0) {
+		float early = clamp(0.7 * pixelAngle / (1.5707963 / N), 0.25, 0.8);
+		sig2 = mix(early * early, sig2, night);
+	}
+	sig2 = max(sig2, 1e-8);
 	float maxR2 = 9.0 * sig2;
 	float inv2Sig2 = -0.72134752 / sig2; // -0.5 * log2(e) / sig2
-	float t7 = time * 7.0;
-	float twAmp = 0.35 * min(airmass, 4.0);
+	float twAmp = mix(0.16, 0.04, smoothstep(0.0, 0.75, dir.y));
 	uint faceSalt = shadeHash(face * 0xcb1ab31fu ^ 0x5bd1e995u);
 	float3 sum = float3(0.0);
 	for (int j = 0; j < 4; j++) {
@@ -707,28 +1136,55 @@ static float3 shadeStars(float3 s, float airmass, float time, float sigmaCells) 
 		float2 dd = cell - pos;
 		float r2 = dot(dd, dd);
 		if (r2 > maxR2) continue;
-		float mag = -1.0 + 7.5 * pow(shadeHash01(h ^ 0x1b56c4e9u), 0.45);
+		float rank = shadeHash01(h ^ 0x1b56c4e9u);
+		float mag = -1.0 + 7.5 * pow(rank, 0.45);
 		float flux = exp2(-1.328771 * mag); // 10^(-0.4 m)
 		float pick = shadeHash01(h ^ 0x7f4a7c15u);
 		float kelvin = pick < 0.55 ? mix(3200.0, 5200.0, pick * (1.0 / 0.55)) : pick < 0.9 ? mix(5200.0, 7500.0, (pick - 0.55) * (1.0 / 0.35))
-			: mix(7500.0, 15000.0, (pick - 0.9) * 10.0);
-		float ph = t7 + shadeHash01(h ^ 0x2545f491u) * 64.0;
-		float pf = floor(ph);
-		float tw0 = shadeHash01(h ^ uint(pf)), tw1 = shadeHash01(h ^ uint(pf + 1.0));
-		float twinkle = 1.0 + twAmp * (mix(tw0, tw1, ph - pf) - 0.5);
-		sum += shadeBlackbody(kelvin) * (flux * twinkle * exp2(r2 * inv2Sig2));
+			: mix(7500.0, 15000.0 + 10000.0 * night, (pick - 0.9) * 10.0);
+		float phase = shadeHash01(h ^ 0x2545f491u) * 64.0;
+		float3 color = shadeBlackbody(kelvin);
+		float early = 1.0;
+		if (night < 1.0) {
+			early += 0.35 * min(1.0 / max(dir.y, 0.05), 4.0) * shadeStarPulse(h, f.time.y * 7.0 + phase, false);
+			if (night <= 0.0) {
+				sum += color * (flux * early * exp2(r2 * inv2Sig2));
+				continue;
+			}
+		}
+		// Rank is uniform before the magnitude curve. Lift the middle, reserving 3x and a faint, twice-as-wide
+		// halo for the brightest ~1%. Keep both Gaussians inside the existing search radius.
+		float hero = night * (1.0 - smoothstep(0.006, 0.014, rank));
+		flux *= 1.0 + 0.65 * night * (1.0 - smoothstep(0.45, 0.86, rank)) + 1.35 * hero;
+		float falloff = r2 * inv2Sig2;
+		float spot = exp2(falloff) + 0.025 * hero * exp2(0.25 * falloff);
+		float rate = 2.0 + 0.2 * float(h & 15u); // 2..5 Hz, independent of brightness
+		float twinkle = 1.0 + 2.0 * twAmp * shadeStarPulse(h, f.time.y * rate + phase, true);
+		sum += color * (flux * mix(early, twinkle, night) * spot);
 	}
 	return sum;
 }
 
 // The Milky Way, baked into ShadeResources.milkyWay (equirectangular in galactic longitude/latitude; shade_post.metal's
 // bake): the band sits 62.9 degrees from the sun path, wheeling with the stars.
-static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw) {
+static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw, float night) {
 	const float ct = 0.4540, st = 0.8910; // cos, sin 62.9 deg
 	float3 g = float3(s.x, ct * s.y - st * s.z, st * s.y + ct * s.z);
 	float lon = atan2(g.y, g.x), lat = asin(clamp(g.z, -1.0, 1.0));
 	constexpr sampler lin(filter::linear, address::repeat);
-	return float3(mw.sample(lin, float2(lon * 0.1591549 + 0.5, lat * 0.3183099 + 0.5), level(0.0)).rgb);
+	float2 uv = float2(lon * 0.1591549 + 0.5, lat * 0.3183099 + 0.5);
+	// Crossfade only at twilight: moving the UV over time would sweep the core across the entire sky at dusk.
+	float3 early = night < 1.0 ? float3(mw.sample(lin, uv, level(0.0)).rgb) : float3(0.0);
+	if (night <= 0.0) return early;
+	// +120 degrees along the band puts the core 55 degrees up at midnight, 60 degrees from the moon (30 deg tilt).
+	uv.x -= 1.0 / 3.0;
+	float4 band = float4(mw.sample(lin, uv, level(0.0)));
+	float core = smoothstep(0.78, 1.0, dot(g.xy, float2(-0.5, 0.8660254)));
+	float3 tint = mix(float3(0.92, 1.04, 1.18), float3(1.14, 1.04, 0.94), core);
+	// The shared bake already contains tileable noise in alpha. Modulate softly so the Great Rift stays organic.
+	float lane = 1.0 - smoothstep(0.02, 0.22, abs(g.z));
+	float dust = 1.08 + (band.a - 0.5) * (0.20 + 0.35 * lane);
+	return mix(early, band.rgb * tint * dust, night);
 }
 
 // The moon's disc, procedural: maria (low-frequency patches) and craters (bowls with bright rims) on a sphere, lit by the
@@ -766,12 +1222,25 @@ static float3 shadeMoonDisc(float2 q, float3 md, float3 pole, float phase) {
 	return float3(albedo * (lit * 3.2 + earthshine)) * limb;
 }
 
+// Same mapping and below-horizon fade as shadeSkyLookup (uMin = 0). The sky also needs the view transmittance
+// in alpha, so keep all four channels of the one atmosphere sample.
+static inline float4 shadeSkyLookupRGBA(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f) {
+	float hl2 = dot(dir.xz, dir.xz);
+	float c = hl2 > 1e-8 ? dot(dir.xz, shadeSkyAxis(f)) * rsqrt(hl2) : 1.0;
+	float2 uv = sqrt(saturate(float2(0.5 - 0.5 * c, dir.y)));
+	uv = (uv * float2(SHADE_LUT_W - 1, SHADE_LUT_H - 1) + 0.5) / float2(SHADE_LUT_W, SHADE_LUT_H);
+	float4 sky = float4(lut.sample(s, uv, level(0.0)));
+	if (dir.y < 0.0) sky.rgb *= mix(1.0, 0.55, saturate(-dir.y * 3.0));
+	return sky;
+}
+
 // The overworld sky's radiance toward unit dir (pre-exposure): the atmosphere (sky-view LUT), a procedural sun disc with
 // per-channel limb darkening and its Mie aureole, the moon, stars and the Milky Way at night. pixelAngle: radians per pixel.
 static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f, constant ShadeLook &L,
                                 texture2d<half> milkyWay, float pixelAngle) {
 	if (shadeDev(f, SHADE_DEV_FLAT_SKY)) return float3(0.3, 0.5, 0.8);
-	float3 sky = shadeSkyLookup(dir, lut, s, f);
+	float4 atmosphere = shadeSkyLookupRGBA(dir, lut, s, f);
+	float3 sky = atmosphere.rgb;
 	float rain = f.weather.x;
 	float above = smoothstep(-0.03, 0.01, dir.y);
 	// sun: disc + aureole
@@ -811,24 +1280,25 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 	// (pack moon) the stars and the Milky Way are the sky's own with SHADE_FEATURE_STARS (mcopt.shade.stars), the moon with
 	// user5.x == 0 (mcopt.shade.moon): a kept moon texture (celestial.fs.metal) keeps the sky's stars, hidden behind its disc
 	bool ownMoon = L.user5.x <= 0.0;
-	float night = shadeFeature(L, SHADE_FEATURE_STARS) ? L.night.x : 0.0;
+	bool shaderSky = shadeFeature(L, SHADE_FEATURE_STARS) && (L.night.x > 0.0 || L.night.y > 0.0);
+	float brightness = shaderSky ? f.weather.w * (1.0 - rain) : 0.0;
 	float3 md = f.moonDirWorld.xyz;
 	float rm = L.sunGeom.z; // the sky's disc, or the kept texture's (PackMoon)
 	float cm = dot(dir, md);
 	bool atMoon = cm > 0.9 && cm > cos(rm * 1.2);
-	if (dir.y > -0.03 && (night > 0.0 || (ownMoon && atMoon))) {
-		// star space (wheels with the tilted sun path)
-		float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
-		float clear = (1.0 - rain) * above;
-		float airmass = 1.0 / max(dir.y, 0.05);
-		float ext = exp(-0.12 * min(airmass, 12.0));
+	if (dir.y > -0.03 && (brightness > 0.0 || (ownMoon && atMoon))) {
 		// (FT2.8, audit idx 79) what lies BEHIND the moon (stars, Milky Way) kept apart: the disc hides it, not the air in front
 		float3 behind = float3(0.0);
-		if (night > 0.0 && clear > 0.0) {
-			float sigma = clamp(0.7 * pixelAngle / (1.5707963 / 420.0), 0.25, 0.8);
-			float3 stars = shadeStars(st, airmass, f.time.y, sigma);
-			float3 mw = L.night.y > 0.001 ? shadeMilkyWay(st, milkyWay) * L.night.y : float3(0.0);
-			behind = (stars * 0.9 + mw) * (night * clear * ext);
+		if (brightness > 0.0) {
+			float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+			float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
+			if (L.night.x > 0.0) behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night) * (0.9 * L.night.x);
+			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
+			// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
+			float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, cm);
+			float ext = atmosphere.a * (1.0 - glare);
+			if (night < 1.0) ext = mix(exp(-0.12 * min(1.0 / max(dir.y, 0.05), 12.0)), ext, night);
+			behind *= brightness * ((1.0 - rain) * above) * ext;
 		}
 		float cover = 0.0;
 		float3 moonLight = float3(0.0);
@@ -895,7 +1365,7 @@ static inline float3 shadeBowColour(float t) {
 	return c * (smoothstep(0.0, 0.12, t) * smoothstep(1.0, 0.93, t));
 }
 static inline float4 shadeBowProfile(float t, constant ShadeLook &L) {
-	if (L.rainbow.x <= 0.5) return float4(shadeBowColour(t), 0.0);
+	if ((int(L.rainbow.x) & 1) == 0) return float4(shadeBowColour(t), 0.0);
 	// Overlap the channel responses across the band, like a spectrum blurred by a spread of drop sizes. The weaker
 	// red response at the inner end gives violet as it overlaps blue.
 	float r = shadeBowBand((t - 0.88) / 0.47), v = shadeBowBand((t - 0.08) / 0.29);
@@ -916,15 +1386,41 @@ static inline float shadeRainbowCos(float3 dir, constant ShadeFrame &f, constant
 static inline float4 shadeRainbowRings(float a, constant ShadeLook &L) {
 	float t1 = (a - 39.6) / 3.2, t2 = (54.6 - a) / 4.4;
 	if (t1 > 0.0 && t1 < 1.0) return shadeBowProfile(t1, L);
-	if (t2 > 0.0 && t2 < 1.0) return shadeBowProfile(t2, L) * SHADE_RAINBOW_SECOND;
+	if (t2 > 0.0 && t2 < 1.0) {
+		int loss = (int(L.rainbow.x) >> 1) & 511;
+		if (loss == 511) return float4(0.0);
+		return shadeBowProfile(t2, L) * (SHADE_RAINBOW_SECOND * (1.0 - float(loss) / 511.0));
+	}
 	return float4(0.0);
 }
-static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, constant ShadeFrame &f, constant ShadeLook &L) {
+static inline float shadeRainbowFeet(constant ShadeLook &L) {
+	return float((int(L.rainbow.x) >> 10) & 127) * 0.01;
+}
+// Meet the existing curtain at nine degrees. Carry a trace through the horizon for views down from a hill.
+static inline float shadeRainbowHeight(float dy) {
+	return smoothstep(-0.03, 0.16, dy);
+}
+// Direct sunlight on the visible part of the shower. Project the ray once, as for the light shafts.
+// Sample the middle of each third, stopping at the cloud ceiling or the first opaque surface.
+static inline float shadeRainbowSun(float3 dir, float showerEnd, constant ShadeLook &L, constant ShadeResources *R) {
+	int shadows = int(L.rainbow.x) >> 17;
+	if (shadows == 0 || L.clouds0.z <= 0.001 || R == nullptr) return 1.0;
+	float near = L.rainbow.z;
+	float step = near * (min(showerEnd, SHADE_RAINBOW_FAR) - 1.0) / 3.0;
+	ShadeCloudRay ray = shadeCloudRay(dir, L);
+	float sun = shadeCloudShadowRay(ray, near + 0.5 * step, L, R->cloudShadow)
+		+ shadeCloudShadowRay(ray, near + 1.5 * step, L, R->cloudShadow)
+		+ shadeCloudShadowRay(ray, near + 2.5 * step, L, R->cloudShadow);
+	return mix(1.0, sun / 3.0, float(shadows) * 0.01);
+}
+static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, constant ShadeFrame &f, constant ShadeLook &L,
+		constant ShadeResources &R) {
 	float c = shadeRainbowCos(dir, f, L);
 	if (dir.y <= -0.2 || f.lightDirWorld.w < 0.5 || c < 0.17) return float4(0.0); // by day only
 	// the drops the eye reaches under the clouds: fewer where the clouds' base is nearer than the shower; and down to the land
 	// that hides the bow's feet (from a hill the sky shows below the horizon)
-	float reach = smoothstep(-0.2, -0.03, dir.y) * smoothstep(1.0, SHADE_RAINBOW_FAR, L.user6.w / max(dir.y, 1e-3));
+	float showerEnd = L.user6.w / max(dir.y, 1e-3);
+	float reach = smoothstep(-0.2, -0.03, dir.y) * smoothstep(1.0, SHADE_RAINBOW_FAR, showerEnd);
 	// the curtain: within 55 degrees of the point opposite the sun (none past 80), thinner with the height, and rising out of
 	// the horizon's haze (whole from 9 degrees up: the far land fades into that haze, and stood out white against a curtain
 	// that reached down to it)
@@ -933,11 +1429,16 @@ static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, con
 	float3 light = mix(f.ambientSky.rgb, float3(shadeLuma(f.ambientSky.rgb)), 0.5) * (SHADE_RAINBOW_GREY * dark);
 	// the bow: 55 .. 39 degrees, .. 15.6 with the veil inside
 	if (c < 0.574 || c > 0.963) return float4(light, dark);
+	float feet = shadeRainbowFeet(L);
+	if (feet > 0.0) reach *= mix(1.0, shadeRainbowHeight(dir.y), feet);
 	float a = acos(c) * 57.29578;
 	float4 rings = shadeRainbowRings(a, L);
+	// The grey curtain remains under a cloud. Only the rings, their colour correction and the inner veil need sun.
+	if (reach <= 0.0 || (a >= 42.8 && !any(rings.rgb > 0.0))) return float4(light, dark);
+	reach *= shadeRainbowSun(dir, showerEnd, L, &R);
 	float3 bow = rings.rgb;
 	float veil = saturate(1.0 - (39.6 - a) / 24.0);
-	if (L.rainbow.x > 0.5) {
+	if ((int(L.rainbow.x) & 1) != 0) {
 		bow += SHADE_RAINBOW_VEIL * veil * veil * (1.0 - smoothstep(39.0, 41.1, a));
 		// Red light over a blue sky reads pink. At the red lobe only, trim the blue above green in the light behind
 		// the curtain. With a grey or warm background there is no blue excess to take away.
@@ -969,8 +1470,16 @@ static __attribute__((noinline)) float3 shadeRainInscatter(float3 p, constant Sh
 	float d = d2 * invDist;
 	float showerEnd = min(d / max(near, 1e-3), L.user6.w / max(dir.y, 1e-3));
 	float reach = smoothstep(1.0, SHADE_RAINBOW_FAR, showerEnd) * smoothstep(-0.2, -0.03, dir.y) * smoothstep(96.0, 192.0, d);
+	// The feet over land fade with the height alone, the same curve as the sky's. Kept this small on purpose: this function
+	// runs on every land pixel inside the bow, and with the aerial perspective and the cloud shadow taps compiled in, the
+	// land's bow cost 3.9 ms more a frame even with both keys at 0 (registers, not work; shore pose, M1 Max, 2560x1440 at
+	// 0.8). Noinline helpers for them were worse (+1.5 ms on all terrain). So the cloud shadows dim the sky's bow only.
+	float feet = shadeRainbowFeet(L);
+	if (feet > 0.0) reach *= mix(1.0, shadeRainbowHeight(dir.y), feet);
 	if (reach <= 0.0) return float3(0.0);
 	float3 bow = shadeRainbowRings(acos(c) * 57.29578, L).rgb;
+	if (!any(bow > 0.0)) return float3(0.0);
+
 	return f.sunColor.rgb * bow * (0.55 * SHADE_RAINBOW_GAIN * L.user6.x * L.rainbow.y * reach * shadeAirSun(L));
 }
 static inline float3 shadeRainbowFog(float3 radiance, float3 p, constant ShadeFrame &f, constant ShadeLook &L) {

@@ -64,7 +64,7 @@ public final class ShadeFrame {
 	public float moonPhase = 1f;
 	public final ShadeSky.Result sky = new ShadeSky.Result();
 	public float sunIntensity, moonIntensity, mie = 1f;
-	public final float[] blockLight = {2.4f, 1.2f, 0.48f}; // torches: warm (~2700 K), strong near, falling off fast (shadeBlockCurve)
+	public final float[] blockLight = {3.8f, 1.62f, 0.38f}; // torches: rich warm amber (~2200 K), hot core, steep falloff (shadeBlockCurve)
 	private final float[] torch = new float[3];
 
 	/**
@@ -74,6 +74,8 @@ public final class ShadeFrame {
 	 */
 	float[] torchLight() {
 		float k = Live.f(ShadeLook.U + "torch", 1f, 0f, 3f), kelvin = Live.f(ShadeLook.U + "torchKelvin", 0f, 0f, 6500f);
+		// (look pass) no style default: on our lv3 A/B (lhall floor at the torch, look=iteration) 2900/3500/4200 K gave S .43/.30/.17 at
+		// 37-44 degrees, a beige light from an orange flame; the torch's own colour keeps it warm in both looks
 		float[] base = this.blockLight;
 		if (kelvin >= 1000f) {
 			float[] bb = ShadeLook.blackbody(kelvin);
@@ -120,6 +122,40 @@ public final class ShadeFrame {
 	public int frameIndex;
 	public boolean underwater;
 	public int eyeSkyLight = 15;
+	/**
+	 * Sky light at the first non-water block above the submerged eye, or the eye's light when unused.
+	 * CPU only, shared by underwater fog and volumetric light in the Overworld.
+	 */
+	public int waterSkyLight = 15;
+	/** (#107) Smoothed dry-biome fraction around the camera (0 = wet biome, 1 = deep desert/savanna/badlands). */
+	public float biomeDry;
+
+	/**
+	 * (#107) Effective rain amount for sky/overcast/lighting/clouds: subtly relieved in dry biomes during world rain so
+	 * deserts stay overcast/stormy without looking soaked (bit-for-bit equal to {@link #rain} when {@link #biomeDry} == 0).
+	 */
+	public float skyRain() {
+		float d = Math.clamp(this.biomeDry, 0f, 1f);
+		if (d <= 0f || this.rain <= 0f) return this.rain;
+		float relief = Live.f("mcopt.shade.weather.drySkyRelief", 0.35f, 0f, 1f);
+		return this.rain * (1f - relief * d * (1f - 0.35f * Math.clamp(this.thunder, 0f, 1f)));
+	}
+
+	/**
+	 * (#107) Effective rain amount for fog/mist/distance haze: strongly relieved in dry biomes during world rain so desert
+	 * air isn't drowned in heavy ground mist while no rain falls (bit-for-bit equal to {@link #rain} when {@link #biomeDry} == 0).
+	 */
+	public float fogRain() {
+		float d = Math.clamp(this.biomeDry, 0f, 1f);
+		if (d <= 0f || this.rain <= 0f) return this.rain;
+		float relief = Live.f("mcopt.shade.weather.dryFogRelief", 0.78f, 0f, 1f);
+		return this.rain * (1f - relief * d * (1f - 0.20f * Math.clamp(this.thunder, 0f, 1f)));
+	}
+
+	/** Shared rain contribution to distance haze, ground mist and volumetric air, after dry-biome relief. */
+	public float rainFogAmount() {
+		return fogRain() * Live.f(ShadeLook.U + "rainFog", 1f, 0f, 3f) * 0.60f;
+	}
 
 	/**
 	 * Recomputes everything derived from the raw inputs above (sun and moon directions, phase, rain, thunder, eye sky light,
@@ -127,15 +163,15 @@ public final class ShadeFrame {
 	 * toward its target over ShadeSky.ADAPT_SECONDS (dtSeconds since the last frame; snap jumps straight to it).
 	 */
 	public void updateAtmosphere(float dtSeconds, boolean snap) {
+		float skyRain = skyRain();
 		ShadeSky.sunsetAway = this.sunsetAway = Live.f(ShadeLook.U + "sunsetAway", 1f, 0f, 1f);
 		ShadeSky.Sky s = new ShadeSky.Sky(this.sunDir.x, this.sunDir.y, this.sunDir.z, this.moonDir.x, this.moonDir.y, this.moonDir.z, this.moonPhase,
-			this.rain, this.thunder);
+			skyRain, this.thunder);
 		ShadeSky.compute(s, this.sky);
 		this.sunIntensity = s.sunIntensity();
 		this.moonIntensity = s.moonIntensity();
 		this.mie = s.mie();
-		// (1.1) user.distanceHaze: the far land's haze; user.rainFog: the rain's share of it (ShadeLook.update reads the same key)
-		float rainFog = this.rain * Live.f(ShadeLook.U + "rainFog", 1f, 0f, 3f);
+		float rainFog = rainFogAmount();
 		this.hazeDensity = 0.0008f * Live.f(ShadeLook.U + "distanceHaze", 1f, 0f, 4f) * (1f + 8f * rainFog); // rain closes the distance in
 		this.hazeStrength = Math.min(0.5f + 0.4f * rainFog, 1f);
 		// Eye adaptation: the light around the camera. Outdoors (sky light 15 at the eye) that's the sky's; deeper in, torches.
@@ -154,7 +190,7 @@ public final class ShadeFrame {
 		target *= 1f + 1.5f * this.nightVision;
 		// (1.2.9, issue #66) both only as far as the sky lights the eye: a cave is as bright in a storm or at sunset as at noon
 		float underSky = Live.b("mcopt.shade.caveGrade", true) ? eyeCurve : 1f;
-		target *= 1f - 0.3f * this.rain * underSky; // rain and storms read darker than a clear day, not adapted back up to it
+		target *= 1f - 0.3f * skyRain * underSky; // rain and storms read darker than a clear day, not adapted back up to it
 		target *= 1f + (s.exposureBias() - 1f) * underSky;
 		target = Math.min(Math.max(target, ShadeSky.EXPOSURE_MIN), ShadeSky.EXPOSURE_MAX * (1f + this.nightVision));
 		if (snap || !(this.exposure > 0f)) {
@@ -206,30 +242,39 @@ public final class ShadeFrame {
 		put4(b, CAMERA_FRACT, (float) (this.cameraX - bx), (float) (this.cameraY - by), (float) (this.cameraZ - bz), (float) (this.cameraY - 63));
 		put4(b, SUN_DIR_WORLD, this.sunDir.x, this.sunDir.y, this.sunDir.z, this.sunDir.y);
 		Vector3f sv = this.view.transformDirection(this.scratchSunView.set(this.sunDir));
-		put4(b, SUN_DIR_VIEW, sv.x, sv.y, sv.z, 0);
+		// (moon on wet ground) w: live, mcopt.shade.wetMoon: the moon's highlight on wet ground stops at this many times its
+		// light and puddles mirror its disc (weather_surface.metal shadeWetShade); 0 = the highlight of before (the day's 60)
+		put4(b, SUN_DIR_VIEW, sv.x, sv.y, sv.z, Live.f("mcopt.shade.wetMoon", 3f, 0f, 60f));
 		put4(b, MOON_DIR_WORLD, this.moonDir.x, this.moonDir.y, this.moonDir.z, this.moonPhase);
 		float[] l = this.sky.lightDir;
 		put4(b, LIGHT_DIR_WORLD, l[0], l[1], l[2], this.sky.sunLight ? 1 : 0);
 		float[] c = this.sky.light;
 		put4(b, SUN_COLOR, c[0], c[1], c[2], ShadeSky.luma(c[0], c[1], c[2]));
-		put3(b, AMBIENT_SKY, this.sky.ambientSky, 0);
-		put3(b, AMBIENT_GROUND, this.sky.ambientGround, 0);
+		// w: live, mcopt.shade.water.swellGlowSky (1): the sun's glow through the swell's crests is weighted by the water's sky light, as
+		// the sun on the terrain is; 0 = as before, the glow wherever the shadow value says lit, which it does in every cave
+		// (water.metal shadeWaterAbove, SHADE_WATER_SWELL)
+		put3(b, AMBIENT_SKY, this.sky.ambientSky, Live.f("mcopt.shade.water.swellGlowSky", 1f, 0f, 1f));
+		// w: live, mcopt.shade.water.lowSkyShadow (1): water with a little sky light (1 to 4) asks the shadow map before it draws the sun's
+		// glint, as the water in the open does; 0 = as before, the sun taken to reach it (terrain_own.metal, shadowSkyMin)
+		put3(b, AMBIENT_GROUND, this.sky.ambientGround, Live.f("mcopt.shade.water.lowSkyShadow", 1f, 0f, 1f));
 		put3(b, AMBIENT_BLOCK, torchLight(), this.minAmbient);
 		put4(b, FOG_COLOR, this.fogColor[0], this.fogColor[1], this.fogColor[2], this.fogColor[3]);
 		put4(b, FOG_RANGE, this.fogEnvStart, this.fogEnvEnd, this.fogRenderStart, this.fogRenderEnd);
 		put4(b, FOG_SKY, this.fogSkyEnd, this.fogCloudEnd, this.hazeDensity, this.hazeStrength);
-		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - this.rain);
+		float skyRain = skyRain();
+		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
 		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], 0);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);
 		put4(b, TIME, this.dayTime, this.gameTimeSeconds, this.exposure, this.partialTick);
-		put4(b, WEATHER, this.rain, this.thunder, this.nightVision, this.starBrightness);
+		put4(b, WEATHER, skyRain, this.thunder, this.nightVision, this.starBrightness);
 		put4(b, JITTER, this.jitterX, this.jitterY, this.prevJitterX, this.prevJitterY);
 		put4(b, ATMOSPHERE, this.sunIntensity, this.moonIntensity, this.mie, ShadeSky.SKY_BRIGHTNESS);
 		put3(b, AMBIENT_TOWARD, this.sky.ambientToward, 0);
 		put3(b, AMBIENT_AWAY, this.sky.ambientAway, 0);
+		ShadeSelfLit.packFrame(b); // (the glow squid's look) the two w lanes above
 		b.putInt(FLAGS, this.dimension).putInt(FLAGS + 4, this.fogType).putInt(FLAGS + 8, this.shadowsEnabled ? 1 : 0).putInt(FLAGS + 12, this.debug);
 		b.putInt(FLAGS2, this.frameIndex).putInt(FLAGS2 + 4, this.underwater ? 1 : 0).putInt(FLAGS2 + 8, this.cascades).putInt(FLAGS2 + 12, this.eyeSkyLight);
 		put4(b, SUN_PATH, (float) Math.sin(Math.toRadians(ShadeSky.SUN_TILT)), (float) Math.cos(Math.toRadians(ShadeSky.SUN_TILT)), devBits(), this.waterTime);

@@ -17,8 +17,10 @@ package mcopt.metal.shade.dims;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeFrame;
 import mcopt.metal.shade.ShadeLook;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.core.BlockPos;
@@ -35,8 +37,8 @@ import org.joml.Vector3f;
  * <li><b>Nether</b>: the biome at the camera (5 palettes, smoothed) gives the ambient (ShadeFrame.ambient*), the fog colour
  * and density, the lava up-light; vanilla's fog is pushed away (DimsFogMixin) and our fog is applied from depth in the final
  * pass.</li>
- * <li><b>End</b>: a fixed violet key light ("a dead star", elevation 55 degrees) with shadows (the shadow pass reads
- * {@link #endLight}), a violet ambient, a thin haze, the sky palette (gradient, nebula, beams), the End flash.</li>
+ * <li><b>End</b>: a fixed ivory-tinted key light ("a dead star", elevation 55 degrees) with shadows (the shadow pass reads
+ * {@link #endLight}), lavender ambient, a thin haze, the sky palette (gradient, eclipse, nebula, beams), the End flash.</li>
  * <li><b>Overworld</b>: the aurora's strength (cold biome, clear night, hashed per night) and a faint green in the night
  * ambient while it shows.</li>
  * </ul>
@@ -72,7 +74,7 @@ public final class ShadeDims {
 
 	// tuning (luminance after exposure E_REF: what a white surface / the fog shows)
 	static final float NETHER_AMBIENT = 0.26f, NETHER_FOG_GAIN = 3.0f, NETHER_LAVA_UP = 0.55f, NETHER_LAVA_Y = 31f, NETHER_SIGMA = 1.2f;
-	static final float END_KEY = 0.72f, END_AMBIENT = 0.17f, END_FOG = 0.05f, END_FOG_SIGMA = 0.0045f;
+	static final float END_KEY = 0.72f, END_AMBIENT = 0.135f, END_FOG = 0.05f, END_FOG_SIGMA = 0.0045f;
 	static final float END_ELEVATION = 55f, END_AZIMUTH = 30f;
 
 	private static final float[] netherW = {1f, 0f, 0f, 0f, 0f};
@@ -86,7 +88,7 @@ public final class ShadeDims {
 	private static volatile float vanillaFogEnd = 96f, vanillaFogStart = 10f;
 	private static float fogEnd = 96f;
 	private static boolean dimsLit;
-	private static int dimension;
+	private static boolean entitiesLit;
 	private static final float[] endLight = endDirection();
 
 	private ShadeDims() {
@@ -100,6 +102,14 @@ public final class ShadeDims {
 	private static float[] endDirection() {
 		double e = Math.toRadians(END_ELEVATION), a = Math.toRadians(END_AZIMUTH);
 		return new float[] {(float) (Math.cos(e) * Math.sin(a)), (float) Math.sin(e), (float) (Math.cos(e) * Math.cos(a))};
+	}
+
+	/**
+	 * The shader lights entities in this dimension (shade_entity.metal): the overworld, or the Nether and End with their own
+	 * lighting on. Elsewhere entities keep the game's colour (ShadeGlowSquidMixin follows it).
+	 */
+	public static boolean entitiesLit() {
+		return entitiesLit;
 	}
 
 	/** DimsFogMixin: vanilla's fog distances in the Nether / End before they are pushed away (our fog scales with them). */
@@ -141,7 +151,7 @@ public final class ShadeDims {
 	 * lightmapped terrain, entities and particles (M2.1's, the cheap path) under our Nether fog and palette. Default: vanilla
 	 * at the performance preset, full otherwise. (Pricing: SKYDIMS.md, M3.3 Status.)
 	 */
-	private static boolean netherVanillaLight() {
+	public static boolean netherVanillaLight() {
 		String v = System.getProperty("mcopt.shade.dims.netherLight");
 		return v == null ? mcopt.metal.shade.Shade.TIER == 0 && NETHER_VANILLA_AT_PERFORMANCE : "vanilla".equalsIgnoreCase(v.trim());
 	}
@@ -176,14 +186,19 @@ public final class ShadeDims {
 		return on() && (dimension == ShadeFrame.DIM_NETHER || dimension == ShadeFrame.DIM_END);
 	}
 
+	/** Both the fog uniform and the shaded pipelines keep vanilla fog throughout blindness and darkness, including their fades. */
+	public static boolean replaceAirFog(float end, boolean effect) {
+		return !effect && end >= 24f;
+	}
+
 	/**
 	 * After ShadeFrame.updateAtmosphere (which, outside the overworld, computed a noon sky we don't use), before the shadow
 	 * glue and the art layer: the dimension's light, ambient, palette and exposure, or the aurora's state in the overworld.
 	 */
 	public static void update(ShadeFrame f, ClientLevel level, SkyRenderState sky, BlockPos camera, float dt, boolean snap) {
-		dimension = f.dimension;
 		boolean changed = lastDim != f.dimension;
 		lastDim = f.dimension;
+		if (changed) bossFogWeight = 0f;
 		float k = snap || changed ? 1f : 1f - (float) Math.exp(-Math.max(dt, 0f) / 3f);
 		dimsLit = on() && (f.dimension == ShadeFrame.DIM_NETHER || f.dimension == ShadeFrame.DIM_END);
 		// (1.1) mcopt.shade.endShadows live
@@ -199,11 +214,14 @@ public final class ShadeDims {
 		ShadeAurora.off();
 		if (!dimsLit) return;
 		fogEnd += (Math.max(vanillaFogEnd, 8f) - fogEnd) * k;
-		if (f.fogType == ShadeFrame.FOG_AIR) f.fogColor[3] = 0f; // our fog (final pass) instead of vanilla's colour
+		if (f.fogType == ShadeFrame.FOG_AIR && replaceAirFog(f.fogEnvEnd,
+			Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState.cameraRenderState.entityRenderState.doesMobEffectBlockSky)) {
+			f.fogColor[3] = 0f;
+		}
 		f.exposure = f.dimension == ShadeFrame.DIM_END ? E_REF * END_EXPOSURE : E_REF;
 		for (int i = 0; i < 8; i++) java.util.Arrays.fill(f.sky.horizon[i], 0f);
 		if (f.dimension == ShadeFrame.DIM_NETHER) nether(f, level, camera, k);
-		else end(f, sky, k);
+		else end(f, sky, k, dt);
 	}
 
 	private static void nether(ShadeFrame f, ClientLevel level, BlockPos camera, float k) {
@@ -243,7 +261,9 @@ public final class ShadeDims {
 		float glow = NETHER_FOG_GAIN * DimsConfig.user("mcopt.shade.user.netherFogGlow");
 		setLuma(fog, fogLuma * glow / E_REF); // the palette's fog as the screen should show it, a little lifted
 		copy3(fog, f.sky.horizon[0]);
-		float[] lavaC = {1.0f, 0.42f, 0.12f};
+		// (look pass) with mcopt.shade.lava.light (live, 1) lava's own light colour, as the coloured lights' (colorlight.metal
+		// SHADE_CL_LAVA) and the path tracer's (ShadeGiMaterials.LAVA_COLOUR) give it; 0 = the torch-like orange before it
+		float[] lavaC = mcopt.metal.shade.Live.i("mcopt.shade.lava.light", 1) == 1 ? new float[] {1.0f, 0.27f, 0.05f} : new float[] {1.0f, 0.42f, 0.12f};
 		setLuma(lavaC, NETHER_LAVA_UP * DimsConfig.user("mcopt.shade.user.lavaGlow") / E_REF * lava);
 		copy3(lavaC, f.sky.horizon[1]);
 		setLuma(acc, fogLuma * glow / E_REF);
@@ -253,29 +273,41 @@ public final class ShadeDims {
 
 	private static float fogDensity;
 	private static boolean bossFog;
+	private static float bossFogWeight;
 
-	private static void end(ShadeFrame f, SkyRenderState sky, float k) {
+	private static void end(ShadeFrame f, SkyRenderState sky, float k, float dt) {
 		float[] key = srgbLin(0xC7B8FF);
-		for (int c = 0; c < 3; c++) key[c] = 0.6f * key[c] / Math.max(luma(key), 1e-6f) + 0.4f; // half way to white: End stone keeps its tint
+		// Normalize the original violet once, before changing any channel. White lets the stone's ivory show through.
+		float keyY = Math.max(luma(key), 1e-6f);
+		for (int c = 0; c < 3; c++) key[c] = 0.30f * key[c] / keyY + 0.70f;
 		// (1.1) the player's End light (mcopt.shade.user.endLight, live; 1 = as released): the key light and the ambient
 		float light = DimsConfig.user("mcopt.shade.user.endLight");
-		setLuma(key, END_KEY * light / E_REF);
+		scale(key, END_KEY * light / E_REF);
 		copy3(key, f.sky.light);
 		f.sky.sunLight = true;
 		System.arraycopy(endLight, 0, f.sky.lightDir, 0, 3);
-		float[] amb = srgbLin(0x5A4A9A);
-		setLuma(amb, END_AMBIENT * light / E_REF);
+		float[] amb = srgbLin(0xB4A1E0);
+		float ambientY = END_AMBIENT * light / E_REF;
+		setLuma(amb, ambientY);
 		copy3(amb, f.sky.ambientSky);
 		float[] ground = amb.clone();
 		scale(ground, 0.55f);
 		copy3(ground, f.sky.ambientGround);
-		float[] side = amb.clone();
-		scale(side, 0.8f);
+		// Warm bounce from the island contributes 12% of the side light at the same luminance.
+		float[] side = srgbLin(0xFFE1B8);
+		setLuma(side, ambientY);
+		for (int c = 0; c < 3; c++) side[c] = 0.8f * (0.88f * amb[c] + 0.12f * side[c]);
 		copy3(side, f.sky.ambientToward);
 		copy3(side, f.sky.ambientAway);
 		float[] fog = srgbLin(0x1A1030);
 		setLuma(fog, END_FOG / E_REF);
 		copy3(fog, f.sky.horizon[0]);
+		// Use the same submerged colour for distant geometry and the underside of the water. Keep the game's
+		// fog range, alpha and status effects. The End has no skylight from which to infer the water's brightness.
+		if (f.fogType == ShadeFrame.FOG_WATER && !Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState.cameraRenderState.entityRenderState.doesMobEffectBlockSky) {
+			float[] water = {0.30f * fog[0] + 0.05f * amb[0], 0.55f * fog[1] + 0.12f * amb[1], 0.55f * fog[2] + 0.14f * amb[2]};
+			ShadeFrame.output(water, f.exposure, f.fogColor);
+		}
 		// sky: zenith, horizon (sRGB of what the screen shows at E_REF), beams, filaments, nebula hues; (1.1) x the player's End
 		// sky (mcopt.shade.user.endSky, live; 1 = as released)
 		float skyGain = DimsConfig.user("mcopt.shade.user.endSky");
@@ -285,9 +317,10 @@ public final class ShadeDims {
 		putSky(f.sky.horizon[5], 0x6AE0FF, skyGain);
 		putSky(f.sky.horizon[6], 0x6A3FA0, 0.7f * skyGain); // the nebula a little fainter: a hint in the void, not cyan smoke
 		putSky(f.sky.horizon[7], 0x2F7F8F, 0.6f * skyGain);
-		// the dragon fight: vanilla draws no sky at all (boss fog); the final pass paints ours then, in a thicker haze
-		bossFog = net.minecraft.client.Minecraft.getInstance().gui.hud.getBossOverlay().shouldCreateWorldFog();
-		fogDensity = END_FOG_SIGMA * DimsConfig.user("mcopt.shade.user.endFog") * (bossFog ? 2.5f : 1f); // (1.1) the player's End haze, live
+		// Ease the dragon's extra haze in and out independently of the exposure snap when entering the End.
+		bossFog = Minecraft.getInstance().gui.hud.getBossOverlay().shouldCreateWorldFog();
+		bossFogWeight += ((bossFog ? 1f : 0f) - bossFogWeight) * (1f - (float) Math.exp(-Math.max(dt, 0f) / 1.5f));
+		fogDensity = END_FOG_SIGMA * DimsConfig.user("mcopt.shade.user.endFog") * (1f + 0.5f * bossFogWeight);
 		// the End flash (26.x): direction from the sky state's angles, as SkyRenderer places its sprite
 		float target = sky.endFlashIntensity;
 		flash += (target - flash) * Math.min(1f, k * 6f);
@@ -355,27 +388,36 @@ public final class ShadeDims {
 		L.putInt(ShadeLook.TIER + 4, features);
 		L.putFloat(ShadeLook.NIGHT + 8, aurora * auroraGain); // (1.1) x mcopt.shade.user.auroraBrightness (emission: linear in it)
 		// M3.3: dimTint.w = kind + 4 x these bits (shade_dims.metal SHADE_DIMS_*), live per frame
-		int dimBits = (!"false".equals(System.getProperty("mcopt.shade.dims.motes")) ? 1 : 0)
-			| (ShadeAurora.active() ? 2 : 0) | (DimsDebug.dhClear() ? 4 : 0);
+		int dimBits = (!"false".equals(System.getProperty("mcopt.shade.dims.motes")) ? 1 : 0) | (ShadeAurora.active() ? 2 : 0);
+		// pack runs even when skydims is off or both dims and aurora skipped update. Match the effective frame
+		// dimension (including DIM_VANILLA fallback) and the exact per-pixel lighting decision the GPU receives.
+		boolean nether = f.dimension == ShadeFrame.DIM_NETHER;
+		boolean perPixel = dimsLit && (!nether || !netherVanillaLight());
+		entitiesLit = f.dimension == ShadeFrame.DIM_OVERWORLD || perPixel;
 		if (dimsLit) {
-			boolean nether = dimension == ShadeFrame.DIM_NETHER;
 			// M3.3: the vanilla-light Nether (mcopt.shade.dims.netherLight=vanilla) keeps vanilla's lightmapped colours (no
 			// FLAG_DIMS_LIT: terrain, entities and particles take their M2.1 path) under our fog
-			if (!(nether && netherVanillaLight())) {
+			if (perPixel) {
 				int bits = (int) F.getFloat(ShadeFrame.SUN_PATH + 8) | FLAG_DIMS_LIT;
 				F.putFloat(ShadeFrame.SUN_PATH + 8, bits);
 			}
 			// dimTint: x fog extinction (1/block), y lava sea level, z border fog radius (blocks), w 1 = Nether, 2 = End, 3 = End
-			// without a sky pass (the dragon fight's boss fog: the final pass paints the sky)
+			// without a sky pass (the dragon fight, ShadePost supplies the HDR background)
 			float border = f.fogRenderStart < f.fogRenderEnd && f.fogRenderEnd < 1e5f ? f.fogRenderEnd : 0f;
 			// the Nether's view distance (Sodium culls there): the border fog closes the view just before it
 			if (nether && netherCull > 0f) border = border > 0f ? Math.min(border, netherCull * 0.97f) : netherCull * 0.97f;
-			put4(L, ShadeLook.DIM_TINT, fogDensity, NETHER_LAVA_Y, border, (nether ? 1 : bossFog ? 3 : 2) + 4 * dimBits);
+			boolean vanillaFog = f.fogType == ShadeFrame.FOG_AIR && f.fogColor[3] >= 0.5f;
+			put4(L, ShadeLook.DIM_TINT, vanillaFog ? 0f : fogDensity, NETHER_LAVA_Y, border, (nether ? 1 : bossFog ? 3 : 2) + 4 * dimBits);
 			put4(L, ShadeLook.FLASH, flashDir.x, flashDir.y, flashDir.z, nether ? 0f : flash);
-			// stay moody: less metering (bible: Nether 0.3, End 0.4), no Purkinje shift, a little more bloom
-			L.putFloat(ShadeLook.EXPOSURE_REF + 4, mcopt.metal.shade.ShadeConfig.AUTO_EXPOSURE ? 0.3f : 0f); // End: was 0.4 (dark void views were lifted into cyan smoke)
+			// ShadeLook already sets zero for fixed exposure. Keep the user's multiplier on the dimmer metering profile.
+			float share = L.getFloat(ShadeLook.EXPOSURE_REF + 4);
+			if (share > 0f) {
+				float meter = (nether ? 0.3f : 0.15f) * Live.f("mcopt.shade.user.autoExposure", 1f, 0f, 2f);
+				L.putFloat(ShadeLook.EXPOSURE_REF + 4, Math.min(share, meter));
+			}
 			L.putFloat(ShadeLook.GRADE1 + 12, 0f);
-			L.putFloat(ShadeLook.BLOOM, L.getFloat(ShadeLook.BLOOM) + (nether ? 0.03f : 0.02f));
+			float bloom = L.getFloat(ShadeLook.BLOOM);
+			if (bloom > 0f) L.putFloat(ShadeLook.BLOOM, bloom + (nether ? 0.03f : 0.02f));
 		} else {
 			// flash is not written here: in the overworld it belongs to the weather module (lightning, written by ShadeLook.pack
 			// before this call); its only consumers on this side (shadeLitDimsExtra, shadeEndSky) run with the dims lit
